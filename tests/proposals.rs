@@ -88,7 +88,7 @@ fn explicit_retry_skips_completed_sources_and_confirms_overwrite() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(failed.progress.lock().unwrap().error.is_some());
-    assert_eq!(failed.progress.lock().unwrap().completed_sources, 1);
+    assert_eq!(failed.progress.lock().unwrap().completed.len(), 1);
     std::fs::write(out.join("a"), b"keep completed edit").unwrap();
     std::fs::write(&b, b"second").unwrap();
     std::fs::write(out.join("b"), b"existing").unwrap();
@@ -195,8 +195,8 @@ fn panel_delivers_batches_before_listing_finishes_and_discards_stale_work() {
         release: Arc<AtomicBool>,
     }
     impl FileSystem for Slow {
-        fn id(&self) -> String {
-            "slow".into()
+        fn id(&self) -> &str {
+            "slow"
         }
         fn label(&self, p: &Path) -> String {
             p.display().to_string()

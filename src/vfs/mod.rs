@@ -1,5 +1,6 @@
 //! Backend-dispatched filesystem operations, inspired by MC's vfs_class/vfs_path_t.
 //! Provider-relative paths never masquerade as OS paths. Open handles own their sessions.
+pub mod archive;
 pub mod cache;
 pub mod local;
 pub mod remote;
@@ -80,6 +81,8 @@ pub enum Kind {
     Directory,
     Symlink,
     Special,
+    /// Listed for information only (for example a link inside an archive). Copies skip it.
+    Unsupported,
 }
 #[derive(Clone, Debug)]
 pub struct Metadata {
@@ -104,6 +107,8 @@ pub struct Capabilities {
     pub trash: bool,
     pub symlink: bool,
     pub seek: bool,
+    /// `open_many` reads several files in one pass; opening them one by one is expensive.
+    pub batch: bool,
 }
 pub struct DirEntry {
     pub name: std::ffi::OsString,
@@ -121,7 +126,7 @@ pub trait WriteHandle: Write + Send {
 }
 pub trait FileSystem: Send + Sync {
     /// Stable session/backend identity, excluding credentials.
-    fn id(&self) -> String;
+    fn id(&self) -> &str;
     fn label(&self, path: &Path) -> String;
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
@@ -142,6 +147,26 @@ pub trait FileSystem: Send + Sync {
         Ok(())
     }
     fn open_read(&self, path: &Path, ctx: &Context) -> Result<Box<dyn Read + Send>>;
+    /// Open a regular file found in a listing, and report its current metadata. Providers
+    /// where a lookup is expensive may refresh only the size.
+    fn open_listed(
+        &self,
+        path: &Path,
+        _listed: &Metadata,
+        ctx: &Context,
+    ) -> Result<(Box<dyn Read + Send>, Metadata)> {
+        let metadata = self.metadata(path, false, ctx)?;
+        anyhow::ensure!(
+            metadata.kind == Kind::File,
+            "No longer a regular file: {}",
+            self.label(path)
+        );
+        Ok((self.open_read(path, ctx)?, metadata))
+    }
+    /// Read several files in the provider's preferred order. Check `Capabilities::batch`.
+    fn open_many(&self, _paths: Vec<PathBuf>, _ctx: &Context) -> Result<BatchReader> {
+        bail!("Batch reads unsupported by this filesystem")
+    }
     fn open_seek(&self, _path: &Path, _ctx: &Context) -> Result<Box<dyn ReadSeek>> {
         bail!("Seekable reads unsupported by this filesystem")
     }
@@ -169,6 +194,14 @@ pub trait FileSystem: Send + Sync {
     /// Providers should refuse existing targets; FTP cannot guarantee this atomically.
     fn rename_in_place(&self, from: &Path, to: &Path, ctx: &Context) -> Result<()> {
         self.rename(from, to, ctx)
+    }
+    /// Whether `to` names the item at `from` itself, differing only in letter case.
+    fn is_case_alias(&self, _from: &Path, _to: &Path) -> bool {
+        false
+    }
+    /// Something the user should know when opening this mount.
+    fn notice(&self) -> Option<String> {
+        None
     }
     fn read_link(&self, _path: &Path, _ctx: &Context) -> Result<PathBuf> {
         bail!("Links unsupported by this filesystem")
@@ -314,7 +347,7 @@ impl Hash for VfsPath {
 }
 impl Ord for VfsPath {
     fn cmp(&self, b: &Self) -> Cmp {
-        self.fs.id().cmp(&b.fs.id()).then(self.path.cmp(&b.path))
+        self.fs.id().cmp(b.fs.id()).then(self.path.cmp(&b.path))
     }
 }
 impl PartialOrd for VfsPath {
@@ -352,9 +385,7 @@ pub fn stream(
             ctx: ctx.clone(),
             abandoned: flag,
         };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| produce(sink, &ctx)))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Filesystem decoder failed unexpectedly")));
-        if let Err(e) = result {
+        if let Err(e) = crate::task::guard(|| produce(sink, &ctx)) {
             let _ = tx.send(Err(io::Error::other(e.to_string())));
         }
     });
@@ -416,6 +447,147 @@ impl Read for PipeReader {
 impl Drop for PipeReader {
     fn drop(&mut self) {
         self.abandoned.store(true, Ordering::Relaxed);
+    }
+}
+enum BatchEvent {
+    Start(PathBuf),
+    Data(Vec<u8>),
+    /// The provider has verified everything sent since `Start`.
+    End,
+    Failed(anyhow::Error),
+}
+/// Files delivered by one worker over a bounded channel. Call `next_file`, then read
+/// until the end; an end of file is reported only once the provider verified the content.
+pub struct BatchReader {
+    rx: mpsc::Receiver<BatchEvent>,
+    buffer: io::Cursor<Vec<u8>>,
+    open: bool,
+    /// A file that started before the previous one ended.
+    restarted: Option<PathBuf>,
+    abandoned: Arc<AtomicBool>,
+    ctx: Context,
+}
+impl BatchReader {
+    /// Whether the last read failed only because the provider is starting that file again,
+    /// for example after a rejected password. Discard it and call `next_file`.
+    pub fn restarting(&self) -> bool {
+        self.restarted.is_some()
+    }
+    pub fn spawn(
+        mut ctx: Context,
+        produce: impl FnOnce(BatchWriter, &Context) -> Result<()> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let reader_ctx = ctx.clone();
+        ctx.abandoned = Some(abandoned.clone());
+        std::thread::spawn(move || {
+            let writer = BatchWriter {
+                tx: tx.clone(),
+                ctx: ctx.clone(),
+            };
+            if let Err(e) = crate::task::guard(|| produce(writer, &ctx)) {
+                let _ = tx.send(BatchEvent::Failed(e));
+            }
+        });
+        Self {
+            rx,
+            buffer: Default::default(),
+            open: false,
+            restarted: None,
+            abandoned,
+            ctx: reader_ctx,
+        }
+    }
+    fn event(&mut self) -> Result<Option<BatchEvent>> {
+        loop {
+            self.ctx.check()?;
+            match self.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(BatchEvent::Failed(e)) => return Err(e),
+                Ok(event) => return Ok(Some(event)),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+    /// The next requested file, skipping whatever is left of the current one.
+    pub fn next_file(&mut self) -> Result<Option<PathBuf>> {
+        let path = loop {
+            if let Some(path) = self.restarted.take() {
+                break path;
+            }
+            match self.event()? {
+                Some(BatchEvent::Start(path)) => break path,
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        };
+        self.open = true;
+        self.buffer = Default::default();
+        Ok(Some(path))
+    }
+}
+impl Read for BatchReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.buffer.read(out)?;
+            if n > 0 || !self.open {
+                return Ok(n);
+            }
+            match self.event().map_err(io::Error::other)? {
+                Some(BatchEvent::Data(data)) => self.buffer = io::Cursor::new(data),
+                Some(BatchEvent::End) => self.open = false,
+                Some(BatchEvent::Start(path)) => {
+                    self.restarted = Some(path);
+                    return Err(io::Error::other("File is being read again"));
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "File ended before it was verified",
+                    ));
+                }
+            }
+        }
+    }
+}
+impl Drop for BatchReader {
+    fn drop(&mut self) {
+        self.abandoned.store(true, Ordering::Relaxed);
+    }
+}
+#[derive(Clone)]
+pub struct BatchWriter {
+    tx: mpsc::SyncSender<BatchEvent>,
+    ctx: Context,
+}
+impl BatchWriter {
+    fn send(&self, event: BatchEvent) -> io::Result<()> {
+        self.ctx.check().map_err(io::Error::other)?;
+        self.tx
+            .send(event)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Reader closed"))
+    }
+    pub fn start(&self, path: PathBuf) -> io::Result<()> {
+        self.send(BatchEvent::Start(path))
+    }
+    pub fn end(&self) -> io::Result<()> {
+        self.send(BatchEvent::End)
+    }
+}
+impl Write for BatchWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(64 * 1024);
+        if n > 0 {
+            self.send(BatchEvent::Data(data[..n].to_vec()))?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 pub fn copy_stream(

@@ -1,7 +1,9 @@
 use crate::{
-    app::{App, Dialog},
-    menu::{Action, MENUS},
+    app::{App, Dialog, Focus, Hit, Purpose, Status},
+    menu::{Action, FUNCTIONS, MENUS},
+    util::{lock, size},
 };
+use crossterm::event::KeyCode as K;
 use ratatui::{prelude::*, widgets::*};
 use std::sync::atomic::Ordering;
 use unicode_segmentation::UnicodeSegmentation;
@@ -11,17 +13,6 @@ const FG: Color = Color::Rgb(210, 219, 230);
 const DIM: Color = Color::Rgb(123, 138, 156);
 const ACCENT: Color = Color::Rgb(96, 210, 190);
 const SELECTED: Color = Color::Rgb(38, 63, 75);
-pub fn size(n: u64) -> String {
-    if n < 1024 {
-        n.to_string()
-    } else if n < 1024 * 1024 {
-        format!("{:.1}K", n as f64 / 1024.0)
-    } else if n < 1024 * 1024 * 1024 {
-        format!("{:.1}M", n as f64 / 1048576.0)
-    } else {
-        format!("{:.1}G", n as f64 / 1073741824.0)
-    }
-}
 fn clip_line(value: &str, width: usize) -> String {
     let clean = value
         .chars()
@@ -76,7 +67,8 @@ pub(crate) fn search_viewport(area: Rect, cursor: usize) -> SearchViewport {
         start: cursor.saturating_sub(usize::from(results.height).saturating_sub(1)),
     }
 }
-fn popup(frame: &mut Frame, app: &mut App, title: &str, text: Text<'_>, height: u16) {
+/// Draw a modal box. Regions recorded below it can no longer be clicked.
+fn popup(frame: &mut Frame, app: &mut App, title: &str, text: Text<'_>, height: u16) -> Rect {
     let area = frame.area();
     let width = area.width.saturating_sub(4).min(86);
     let height = height.min(area.height.saturating_sub(2));
@@ -86,7 +78,7 @@ fn popup(frame: &mut Frame, app: &mut App, title: &str, text: Text<'_>, height: 
         width,
         height,
     );
-    app.dialog_area = rect;
+    app.hits.clear();
     frame.render_widget(Clear, rect);
     frame.render_widget(
         Paragraph::new(text)
@@ -99,11 +91,31 @@ fn popup(frame: &mut Frame, app: &mut App, title: &str, text: Text<'_>, height: 
             ),
         rect,
     );
+    rect
+}
+/// Draw clickable labels on one line of a popup.
+fn buttons(frame: &mut Frame, app: &mut App, popup: Rect, row: u16, labels: &[(&str, K)]) {
+    let row = popup.y + row;
+    if row + 1 >= popup.bottom() {
+        return;
+    }
+    let mut x = popup.x + 2;
+    for (label, key) in labels {
+        let width = (Span::raw(*label).width() as u16).min(popup.right().saturating_sub(x + 1));
+        let area = Rect::new(x, row, width, 1);
+        frame.render_widget(
+            Paragraph::new(*label).style(Style::default().fg(ACCENT).bg(BG)),
+            area,
+        );
+        app.hits.push((area, Hit::Key(*key)));
+        x = area.right() + 2;
+    }
 }
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.height = area.height;
     app.width = area.width;
+    app.hits.clear();
     if let Some(viewer) = &mut app.viewer {
         viewer.draw(frame);
         draw_priority_overlays(frame, app);
@@ -139,7 +151,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let mut x = area.x + 4;
     for (i, menu) in MENUS.iter().enumerate() {
         let rect = Rect::new(x, area.y, menu.label.len() as u16 + 2, 1);
-        app.menu_tabs[i] = rect;
+        app.hits.push((rect, Hit::MenuTab(i)));
         let style = if app.menu.as_ref().is_some_and(|m| m.category == i) {
             Style::default().fg(BG).bg(ACCENT).bold()
         } else {
@@ -155,6 +167,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(rows[1]);
     for (i, &rect) in panels.iter().enumerate() {
         app.areas[i] = rect;
+        app.hits.push((rect, Hit::Panel(i)));
         let p = &mut app.panels[i];
         let visible = rect.height.saturating_sub(3).max(1) as usize;
         if p.cursor < p.offset {
@@ -193,7 +206,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 " {} items · {:?}{} ",
                 p.entries.len(),
                 p.sort,
-                if p.loading { " · Loading…" } else { "" }
+                if p.loading {
+                    " · Loading…"
+                } else if p.is_busy() {
+                    " · Refreshing…"
+                } else {
+                    ""
+                }
             )
         } else {
             let (bytes, pending, errors) = p.selection_size();
@@ -223,6 +242,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let header = Row::new(["Name", "Size", "Modified"]).style(Style::default().fg(DIM));
         let mut table_rows = vec![];
         for index in p.offset..(p.offset + visible).min(p.entries.len() + 1) {
+            let row = Rect::new(
+                rect.x,
+                rect.y + 2 + (index - p.offset) as u16,
+                rect.width,
+                1,
+            );
+            app.hits.push((
+                row,
+                Hit::Row {
+                    panel: i,
+                    row: index,
+                },
+            ));
             let (name, bytes, date, selected, directory) = if index == 0 {
                 (
                     format!("{} ..", icons::PARENT),
@@ -252,6 +284,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         } else {
                             "DIR".into()
                         }
+                    } else if e.unsupported {
+                        "LINK?".into()
                     } else {
                         size(e.size)
                     },
@@ -315,34 +349,37 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     let (label, message, color) = match &app.status {
-        crate::app::Status::Info(text) => ("Info", text, FG),
-        crate::app::Status::Cancelled(text) => ("Cancelled", text, Color::Yellow),
-        crate::app::Status::Failure(text) => ("Failed", text, Color::LightRed),
+        _ if app.prompt_held() => (
+            "Waiting",
+            "a background job needs an answer; finish or close this first",
+            Color::Yellow,
+        ),
+        Status::Info(text) => ("Info", text.as_str(), FG),
+        Status::Cancelled(text) => ("Cancelled", text.as_str(), Color::Yellow),
+        Status::Failure(text) => ("Failed", text.as_str(), Color::LightRed),
     };
     frame.render_widget(
         Paragraph::new(format!("{label}: {message}")).style(Style::default().fg(color).bg(BG)),
         rows[2],
     );
-    let buttons = Layout::horizontal([Constraint::Ratio(1, 10); 10]).split(rows[3]);
-    for (i, label) in [
-        "Help", "Rename", "View", "Edit", "Copy", "Move", "Mkdir", "Delete", "Menu", "Quit",
-    ]
-    .iter()
-    .enumerate()
-    {
+    let keys = Layout::horizontal([Constraint::Ratio(1, 10); 10]).split(rows[3]);
+    for (i, label) in FUNCTIONS.iter().enumerate() {
+        if let Some(action) = Action::function(i as u8 + 1) {
+            app.hits.push((keys[i], Hit::Action(action)));
+        }
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(format!("{}", i + 1), Style::default().fg(ACCENT)),
                 Span::styled(format!(" {label}"), Style::default().fg(FG)),
             ]))
             .style(Style::default().bg(Color::Rgb(30, 38, 49))),
-            buttons[i],
+            keys[i],
         );
     }
     if let Some(search) = &app.search {
-        let results = search.results.lock().unwrap();
+        let results = lock(&search.results);
         let view = search_viewport(area, search.cursor);
-        app.dialog_area = view.popup;
+        app.hits.clear();
         frame.render_widget(Clear, view.popup);
         frame.render_widget(
             Block::bordered()
@@ -360,7 +397,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     } else {
                         "searching"
                     },
-                    *search.errors.lock().unwrap()
+                    search.errors.load(Ordering::Relaxed)
                 ),
                 usize::from(view.results.width),
             )),
@@ -373,6 +410,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .take(usize::from(view.results.height))
             .enumerate()
         {
+            let line = Rect::new(
+                view.results.x,
+                view.results.y + row as u16,
+                view.results.width,
+                1,
+            );
+            app.hits.push((line, Hit::SearchResult(i)));
             frame.render_widget(
                 Paragraph::new(clip_line(
                     &format!(
@@ -387,12 +431,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 } else {
                     FG
                 })),
-                Rect::new(
-                    view.results.x,
-                    view.results.y + row as u16,
-                    view.results.width,
-                    1,
-                ),
+                line,
             );
         }
         frame.render_widget(
@@ -405,7 +444,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             ),
         );
     }
-    draw_menu(frame, app);
+    if app.focus() == Focus::Menu {
+        draw_menu(frame, app);
+    }
     if let Some(dialog) = &app.dialog {
         let (title, text, height) = match dialog {
             Dialog::Input {
@@ -418,15 +459,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Text::from(format!(
                     "{}\n {}▏{}\n\n Enter: confirm   Esc: cancel   Ctrl+U: clear",
                     match purpose {
-                        crate::app::Purpose::Copy(sources) | crate::app::Purpose::Move(sources) =>
-                            clip_line(
-                                &sources
-                                    .iter()
-                                    .map(|p| p.display())
-                                    .collect::<Vec<_>>()
-                                    .join(", "),
-                                80
-                            ),
+                        Purpose::Copy(sources) | Purpose::Move(sources) => clip_line(
+                            &sources
+                                .iter()
+                                .map(|p| p.display())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            80
+                        ),
                         _ => String::new(),
                     },
                     &value[..*cursor],
@@ -479,7 +519,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     .skip(app.job_cursor / 4 * 4)
                     .take(4)
                 {
-                    let p = job.progress.lock().unwrap();
+                    let p = lock(&job.progress);
                     lines.push(Line::styled(
                         clip_line(
                             &format!(
@@ -504,13 +544,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                         ),
                         Style::default().fg(if i == app.job_cursor { ACCENT } else { FG }),
                     ));
-                    lines.push(Line::from(clip_line(&p.current, row_width)));
+                    lines.push(Line::from(clip_line(
+                        p.notes().filter(|_| p.done).as_ref().unwrap_or(&p.current),
+                        row_width,
+                    )));
                 }
                 while lines.len() < 8 {
                     lines.push(Line::from(""));
                 }
                 if let Some(job) = app.jobs.get(app.job_cursor) {
-                    let p = job.progress.lock().unwrap();
+                    let p = lock(&job.progress);
                     if !p.done {
                         let rate = p.bytes as f64 / job.started.elapsed().as_secs_f64().max(0.1);
                         if let Some(total) = p.current_total {
@@ -548,7 +591,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     lines.push(Line::from("No jobs yet."));
                 }
                 lines.push(Line::from(
-                    "↑/↓: select · c: cancel selected · r: retry failed",
+                    "↑/↓: select · c: cancel selected · r: retry failed · x: clear finished",
                 ));
                 lines.push(Line::from(
                     "Retry restarts remaining sources; conflicts ask again.",
@@ -563,63 +606,82 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 6,
             ),
         };
-        popup(frame, app, &title, text, height);
-        let footer = match &app.dialog {
-            Some(Dialog::Input { .. } | Dialog::Delete { .. }) => " [ Confirm ]     [ Cancel ]",
-            Some(Dialog::Jobs) => " [ Cancel ] [ Retry ] [ Close ]",
-            Some(Dialog::Quit) => " [ Cancel jobs ]  [ Keep working ]",
-            _ => " [ Close ]",
+        let footer: &[(&str, K)] = match dialog {
+            Dialog::Input { .. } | Dialog::Delete { .. } => {
+                &[("[ Confirm ]", K::Enter), ("[ Cancel ]", K::Esc)]
+            }
+            Dialog::Jobs => &[
+                ("[ Cancel ]", K::Char('c')),
+                ("[ Retry ]", K::Char('r')),
+                ("[ Clear ]", K::Char('x')),
+                ("[ Close ]", K::Esc),
+            ],
+            Dialog::Quit => &[("[ Cancel jobs ]", K::Enter), ("[ Keep working ]", K::Esc)],
+            Dialog::Message { .. } => &[("[ Close ]", K::Esc)],
         };
-        let a = app.dialog_area;
-        frame.render_widget(
-            Paragraph::new(footer).style(Style::default().fg(ACCENT).bg(BG)),
-            Rect::new(
-                a.x + 1,
-                a.bottom().saturating_sub(2),
-                a.width.saturating_sub(2),
-                1,
-            ),
-        );
+        let delete = matches!(dialog, Dialog::Delete { .. });
+        let jobs = matches!(dialog, Dialog::Jobs);
+        let a = popup(frame, app, &title, text, height);
+        buttons(frame, app, a, a.height.saturating_sub(2), footer);
+        if delete && a.height > 4 {
+            let trash = Rect::new(a.x + 1, a.y + 3, 21, 1);
+            let permanent = Rect::new(trash.right(), trash.y, a.right() - trash.right() - 1, 1);
+            app.hits.push((trash, Hit::DeleteMode { permanent: false }));
+            app.hits
+                .push((permanent, Hit::DeleteMode { permanent: true }));
+        }
+        if jobs {
+            let first = app.job_cursor / 4 * 4;
+            for job in first..app.jobs.len().min(first + 4) {
+                let y = a.y + 1 + 2 * (job - first) as u16;
+                if y + 2 < a.bottom() {
+                    let area = Rect::new(a.x + 1, y, a.width - 2, 2);
+                    app.hits.push((area, Hit::Job(job)));
+                }
+            }
+        }
     }
     if let Some(task) = &app.archive {
         let text = format!(
-            "Reading archive index…\n{} entries\nEsc: cancel",
-            *task.bytes.lock().unwrap()
+            "Reading archive index…\n{} entries",
+            task.entries.load(Ordering::Relaxed)
         );
-        popup(frame, app, "Open archive", text.into(), 7);
+        let a = popup(frame, app, "Open archive", text.into(), 7);
+        buttons(frame, app, a, 4, &[("Esc: cancel", K::Esc)]);
     }
     draw_priority_overlays(frame, app);
 }
 
 fn draw_priority_overlays(frame: &mut Frame, app: &mut App) {
-    let conflict = app.jobs.iter().find_map(|j| {
-        j.progress
-            .lock()
-            .unwrap()
-            .conflict
-            .as_ref()
-            .map(|c| c.path.display().to_string())
-    });
-    if let Some(path) = conflict {
-        popup(frame, app, "Destination exists", format!("{path}\n\no: overwrite   a: overwrite all\ns / Enter: skip   n: skip all   Esc: cancel job").into(), 9);
-    }
-    if app.viewing.is_some() {
-        popup(
-            frame,
-            app,
-            "View file",
-            "Preparing stream…\nEsc: cancel".into(),
-            6,
-        );
-    }
     if app.connecting.is_some() {
-        popup(
+        let a = popup(
             frame,
             app,
             "Connecting / opening directory",
-            "Working…\nEsc: cancel".into(),
+            "Working…".into(),
             6,
         );
+        buttons(frame, app, a, 3, &[("Esc: cancel", K::Esc)]);
+    }
+    let conflict = app.conflict().and_then(|job| {
+        let progress = lock(&app.jobs[job].progress);
+        progress.conflict.as_ref().map(|c| c.path.display())
+    });
+    if let Some(path) = conflict {
+        let width = frame.area().width.saturating_sub(6).min(84);
+        let path = clip_line(&path, width.into());
+        let a = popup(frame, app, "Destination exists", path.into(), 9);
+        let overwrite = [
+            ("o: overwrite", K::Char('o')),
+            ("a: overwrite all", K::Char('a')),
+        ];
+        let skip = [
+            ("s / Enter: skip", K::Char('s')),
+            ("n: skip all", K::Char('n')),
+            ("Esc: cancel job", K::Esc),
+        ];
+        buttons(frame, app, a, 3, &overwrite);
+        buttons(frame, app, a, 4, &skip);
     }
     if let Some(password) = &app.password {
         let remote = crate::vfs::remote::is_url(&password.request.resource);
@@ -662,6 +724,12 @@ fn draw_priority_overlays(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_menu(frame: &mut Frame, app: &mut App) {
+    let tabs: Vec<_> = app
+        .hits
+        .iter()
+        .filter(|(_, hit)| matches!(hit, Hit::MenuTab(_)))
+        .copied()
+        .collect();
     let Some(state) = &mut app.menu else {
         return;
     };
@@ -670,12 +738,12 @@ fn draw_menu(frame: &mut Frame, app: &mut App) {
     let width = 34.min(area.width);
     let height = (menu.items.len() as u16 + 2).min(area.height.saturating_sub(2));
     let rect = Rect::new(
-        app.menu_tabs[state.category].x.min(area.right() - width),
+        tabs[state.category].0.x.min(area.right() - width),
         area.y + 1,
         width,
         height,
     );
-    app.menu_area = rect;
+    app.hits = tabs;
     let visible = height.saturating_sub(2).max(1) as usize;
     if state.cursor < state.offset {
         state.offset = state.cursor;
@@ -711,6 +779,7 @@ fn draw_menu(frame: &mut Frame, app: &mut App) {
         };
         let label = format!("{} {}", if checked { "✓" } else { " " }, item.label);
         let row_area = Rect::new(rect.x + 1, rect.y + 1 + row as u16, rect.width - 2, 1);
+        app.hits.push((row_area, Hit::MenuItem(index)));
         frame.render_widget(Paragraph::new(label).style(style), row_area);
         let shortcut_width = item.shortcut.len() as u16;
         if shortcut_width > 0 {

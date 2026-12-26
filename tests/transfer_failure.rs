@@ -17,8 +17,8 @@ struct InterruptedSource {
     removed: Arc<AtomicBool>,
 }
 impl FileSystem for InterruptedSource {
-    fn id(&self) -> String {
-        "test-remote-source".into()
+    fn id(&self) -> &str {
+        "test-remote-source"
     }
     fn label(&self, _: &Path) -> String {
         "test-remote://source".into()

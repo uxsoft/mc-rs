@@ -43,6 +43,10 @@ impl Config {
         }
         safe(&endpoint.host)?;
         safe(&endpoint.user)?;
+        ensure!(
+            !endpoint.user.is_empty(),
+            "No user name for {original}; use an address such as ssh://name@{original}/"
+        );
         ensure!(endpoint.port > 0, "Invalid SSH port");
         let expand = |v: &str| -> Result<String> {
             let mut out = String::new();
@@ -126,9 +130,9 @@ fn parse(
             let mut no = false;
             for pattern in args {
                 if let Some(p) = pattern.strip_prefix('!') {
-                    no |= crate::app::wildcard(&p.to_lowercase(), host);
+                    no |= crate::util::wildcard(&p.to_lowercase(), host);
                 } else {
-                    yes |= crate::app::wildcard(&pattern.to_lowercase(), host);
+                    yes |= crate::util::wildcard(&pattern.to_lowercase(), host);
                 }
             }
             *active = yes && !no;
@@ -151,14 +155,16 @@ fn parse(
                         let pattern = p.file_name().context("Invalid Include")?.to_string_lossy();
                         for e in std::fs::read_dir(parent)? {
                             let e = e?;
-                            if crate::app::wildcard(&pattern, &e.file_name().to_string_lossy()) {
+                            if crate::util::wildcard(&pattern, &e.file_name().to_string_lossy()) {
                                 files.push(e.path());
                             }
                         }
                     }
                     files.sort();
                     for f in files {
-                        parse(&f, host, home, active, values, keys, depth + 1)?;
+                        // Host blocks inside an included file end with that file.
+                        let mut included = *active;
+                        parse(&f, host, home, &mut included, values, keys, depth + 1)?;
                     }
                 }
             } else if key == "identityfile" {
@@ -200,6 +206,27 @@ fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_blocks_in_included_files_do_not_affect_the_including_file() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(home.path().join(".ssh").join(name), text).unwrap();
+        };
+        write("config", "Include extra\n Port 2222\n User alice\n");
+        write("extra", "Host unrelated\n User mallory\n");
+        let endpoint = Endpoint::parse("ssh://server/").unwrap();
+        let c = Config::resolve(endpoint, false, false, home.path()).unwrap();
+        assert_eq!((&*c.endpoint.user, c.endpoint.port), ("alice", 2222));
+    }
+    #[test]
+    fn a_missing_user_name_is_reported_only_after_reading_the_configuration() {
+        let home = tempfile::tempdir().unwrap();
+        let mut endpoint = Endpoint::parse("ssh://server/").unwrap();
+        endpoint.user.clear();
+        let error = Config::resolve(endpoint, false, false, home.path()).unwrap_err();
+        assert!(error.to_string().contains("ssh://name@server/"), "{error}");
+    }
     #[test]
     fn aliases_keys_include_and_url_overrides() {
         let home = tempfile::tempdir().unwrap();

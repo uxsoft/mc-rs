@@ -4,9 +4,11 @@ use suppaftp::{DataStream, FtpStream, Mode, types::FileType};
 
 #[derive(Clone)]
 pub(super) struct Ftp {
+    id: String,
     endpoint: Endpoint,
     password: Arc<Secret>,
     mfmt: bool,
+    idle: Arc<Idle<FtpStream>>,
 }
 fn control(endpoint: &Endpoint, ctx: &Context) -> Result<FtpStream> {
     let socket = socket(endpoint, ctx)?;
@@ -44,13 +46,18 @@ impl Ftp {
             safe(&password)?;
             let mut ftp = control(&endpoint, ctx)?;
             if ftp.login(&endpoint.user, &password).is_ok() {
+                ftp.transfer_type(FileType::Binary)?;
                 let mfmt = ftp
                     .feat()
                     .is_ok_and(|features| features.keys().any(|k| k.eq_ignore_ascii_case("MFMT")));
+                let idle = Arc::new(Idle::default());
+                idle.put(ftp);
                 return Ok(Self {
                     mfmt,
+                    id: endpoint.id(),
                     endpoint,
                     password: Arc::new(password),
+                    idle,
                 });
             }
             if endpoint.user == "anonymous" {
@@ -59,7 +66,28 @@ impl Ftp {
         }
         bail!("FTP authentication failed")
     }
-    fn session(&self, ctx: &Context) -> Result<FtpStream> {
+    /// The idle control connection, or a new one. Return it with `self.idle.put`.
+    fn session(&self, mutation: bool, ctx: &Context) -> Result<FtpStream> {
+        ctx.check()?;
+        match self.idle.take(mutation, |ftp| Ok(ftp.noop()?)) {
+            Some(ftp) => Ok(ftp),
+            None => self.login(ctx),
+        }
+    }
+    fn with<T>(
+        &self,
+        mutation: bool,
+        ctx: &Context,
+        f: impl FnOnce(&mut FtpStream) -> Result<T>,
+    ) -> Result<T> {
+        let mut ftp = self.session(mutation, ctx)?;
+        let result = f(&mut ftp);
+        if result.as_ref().map_or_else(is_missing, |_| true) {
+            self.idle.put(ftp);
+        }
+        result
+    }
+    fn login(&self, ctx: &Context) -> Result<FtpStream> {
         let mut ftp = control(&self.endpoint, ctx)?;
         ftp.login(self.endpoint.user.as_str(), self.password.as_str())?;
         ftp.transfer_type(FileType::Binary)?;
@@ -108,6 +136,13 @@ impl Ftp {
                 "FTP listing exceeds size limits"
             );
             let line = line.trim_end_matches(['\r', '\n']);
+            let total = |l: &str| {
+                l.strip_prefix("total ")
+                    .is_some_and(|n| n.trim().parse::<u64>().is_ok())
+            };
+            if !machine && total(line) {
+                continue; // Unix servers may pass on the summary line of `ls -l`.
+            }
             if machine
                 && line.split_once(' ').is_some_and(|(facts, _)| {
                     facts.split(';').any(|f| {
@@ -150,6 +185,20 @@ impl Ftp {
         ftp.close_data_connection(reader.into_inner())?;
         Ok(())
     }
+    fn reader(&self, path: &Path, metadata: &Metadata, ctx: &Context) -> Result<Reader> {
+        ensure!(
+            metadata.kind == Kind::File,
+            "Only regular files may be read"
+        );
+        Ok(Reader {
+            fs: self.clone(),
+            path: wire_path(path)?,
+            ctx: ctx.clone(),
+            transfer: None,
+            position: 0,
+            length: metadata.size,
+        })
+    }
     fn stat(ftp: &mut FtpStream, path: &str, ctx: &Context) -> Result<Metadata> {
         if path == "/" {
             ftp.cwd("/")?;
@@ -164,8 +213,8 @@ impl Ftp {
     }
 }
 impl FileSystem for Ftp {
-    fn id(&self) -> String {
-        self.endpoint.id()
+    fn id(&self) -> &str {
+        &self.id
     }
     fn label(&self, path: &Path) -> String {
         self.endpoint.label(path)
@@ -185,18 +234,20 @@ impl FileSystem for Ftp {
     }
     fn metadata(&self, path: &Path, follow: bool, ctx: &Context) -> Result<Metadata> {
         let path = wire_path(path)?;
-        let mut ftp = self.session(ctx)?;
-        let meta = Self::stat(&mut ftp, &path, ctx)?;
-        if follow && meta.kind == Kind::Symlink {
-            if ftp.cwd(&path).is_ok() {
-                return Ok(Metadata::directory());
+        self.with(false, ctx, |ftp| {
+            let meta = Self::stat(ftp, &path, ctx)?;
+            if follow && meta.kind == Kind::Symlink {
+                if ftp.cwd(&path).is_ok() {
+                    return Ok(Metadata::directory());
+                }
+                bail!("FTP cannot resolve this symlink safely");
             }
-            bail!("FTP cannot resolve this symlink safely");
-        }
-        Ok(meta)
+            Ok(meta)
+        })
     }
     fn read_dir(&self, path: &Path, ctx: &Context) -> Result<Vec<DirEntry>> {
-        Self::listing(&mut self.session(ctx)?, &wire_path(path)?, ctx)
+        let path = wire_path(path)?;
+        self.with(false, ctx, |ftp| Self::listing(ftp, &path, ctx))
     }
     fn visit_dir(
         &self,
@@ -204,26 +255,41 @@ impl FileSystem for Ftp {
         ctx: &Context,
         emit: &mut dyn FnMut(DirEntry) -> Result<()>,
     ) -> Result<()> {
-        Self::visit_listing(&mut self.session(ctx)?, &wire_path(path)?, ctx, emit)
+        let path = wire_path(path)?;
+        self.with(false, ctx, |ftp| Self::visit_listing(ftp, &path, ctx, emit))
     }
     fn open_read(&self, path: &Path, ctx: &Context) -> Result<Box<dyn Read + Send>> {
         Ok(Box::new(self.open_seek(path, ctx)?))
     }
     fn open_seek(&self, path: &Path, ctx: &Context) -> Result<Box<dyn ReadSeek>> {
-        let meta = self.metadata(path, true, ctx)?;
-        ensure!(meta.kind == Kind::File, "Only regular files may be read");
-        Ok(Box::new(Reader {
-            fs: self.clone(),
-            path: wire_path(path)?,
-            ctx: ctx.clone(),
-            transfer: None,
-            position: 0,
-            length: meta.size,
-        }))
+        Ok(Box::new(self.reader(
+            path,
+            &self.metadata(path, true, ctx)?,
+            ctx,
+        )?))
+    }
+    fn open_listed(
+        &self,
+        path: &Path,
+        listed: &Metadata,
+        ctx: &Context,
+    ) -> Result<(Box<dyn Read + Send>, Metadata)> {
+        let mut metadata = listed.clone();
+        // A full lookup would list the whole parent directory. SIZE is an optional command.
+        let wire = wire_path(path)?;
+        let size = self.with(false, ctx, |ftp| match ftp.size(&wire) {
+            Ok(size) => Ok(Some(size as u64)),
+            Err(suppaftp::FtpError::UnexpectedResponse(_) | suppaftp::FtpError::BadResponse) => {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        })?;
+        metadata.size = size.unwrap_or(listed.size);
+        Ok((Box::new(self.reader(path, &metadata, ctx)?), metadata))
     }
     fn create(&self, path: &Path, overwrite: bool, ctx: &Context) -> Result<Box<dyn WriteHandle>> {
         let path = wire_path(path)?;
-        let mut ftp = self.session(ctx)?;
+        let mut ftp = self.session(true, ctx)?;
         // MKD reserves a unique staging directory even on servers without STOU.
         let parent = Path::new(&path).parent().context("No FTP parent")?;
         let stage_dir = format!(
@@ -259,51 +325,53 @@ impl FileSystem for Ftp {
     }
     fn set_metadata(&self, path: &Path, metadata: &Metadata, ctx: &Context) -> Result<()> {
         if self.mfmt && metadata.kind == Kind::File {
-            set_mtime(&mut self.session(ctx)?, &wire_path(path)?, metadata)?;
+            let path = wire_path(path)?;
+            self.with(true, ctx, |ftp| set_mtime(ftp, &path, metadata))?;
         }
         Ok(())
     }
     fn mkdir(&self, path: &Path, ctx: &Context) -> Result<()> {
-        self.session(ctx)?.mkdir(wire_path(path)?)?;
-        Ok(())
+        let path = wire_path(path)?;
+        self.with(true, ctx, |ftp| Ok(ftp.mkdir(path)?))
+    }
+    fn rename(&self, from: &Path, to: &Path, ctx: &Context) -> Result<()> {
+        self.rename_in_place(from, to, ctx)
     }
     fn rename_in_place(&self, from: &Path, to: &Path, ctx: &Context) -> Result<()> {
         let from = wire_path(from)?;
         let to = wire_path(to)?;
-        let mut ftp = self.session(ctx)?;
-        match Self::stat(&mut ftp, &to, ctx) {
-            Ok(_) => bail!("Destination already exists: {to}"),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(e) => return Err(e),
-        }
-        ctx.check()?;
-        ftp.rename(&from, &to)
-            .context("FTP rename could not be confirmed; inspect both names before retrying")?;
-        Ok(())
+        self.with(true, ctx, |ftp| {
+            match Self::stat(ftp, &to, ctx) {
+                Ok(_) => bail!("Destination already exists: {to}"),
+                Err(e) if is_missing(&e) => {}
+                Err(e) => return Err(e),
+            }
+            ctx.check()?;
+            ftp.rename(&from, &to)
+                .context("FTP rename could not be confirmed; inspect both names before retrying")
+        })
     }
     fn remove(&self, path: &Path, directory: bool, ctx: &Context) -> Result<()> {
         let path = wire_path(path)?;
         ensure!(path != "/", "Cannot remove an FTP root");
-        let mut ftp = self.session(ctx)?;
-        if directory {
-            ftp.rmdir(path)?;
-        } else {
-            ftp.rm(path)?;
-        }
-        Ok(())
+        self.with(true, ctx, |ftp| {
+            Ok(if directory {
+                ftp.rmdir(path)
+            } else {
+                ftp.rm(path)
+            }?)
+        })
     }
     fn canonical(&self, path: &Path) -> Result<PathBuf> {
         let path = wire_path(path)?;
-        let ctx = Context::default();
-        let mut ftp = self.session(&ctx)?;
-        if ftp.cwd(&path).is_ok() {
-            return Ok(ftp.pwd()?.into());
-        }
-        let p = Path::new(&path);
-        ftp.cwd(wire_path(p.parent().context("No FTP parent")?)?)?;
-        Ok(PathBuf::from(ftp.pwd()?).join(p.file_name().context("No FTP filename")?))
+        self.with(false, &Context::default(), |ftp| {
+            if ftp.cwd(&path).is_ok() {
+                return Ok(ftp.pwd()?.into());
+            }
+            let p = Path::new(&path);
+            ftp.cwd(wire_path(p.parent().context("No FTP parent")?)?)?;
+            Ok(PathBuf::from(ftp.pwd()?).join(p.file_name().context("No FTP filename")?))
+        })
     }
 }
 type Data = TcpStream;
@@ -327,11 +395,12 @@ impl Read for Reader {
                     let mut extra = [0];
                     ensure!(data.read(&mut extra)? == 0, "FTP file grew during transfer");
                     ftp.finalize_retr_stream(data)?;
+                    self.fs.idle.put(ftp);
                 }
                 return Ok(0);
             }
             if self.transfer.is_none() {
-                let mut ftp = self.fs.session(&self.ctx)?;
+                let mut ftp = self.fs.session(false, &self.ctx)?;
                 if self.position > 0 {
                     ftp.resume_transfer(self.position.try_into()?)?;
                 }
@@ -427,16 +496,18 @@ impl WriteHandle for Writer {
                     "Cannot replace an FTP directory, link, or special file"
                 );
             }
-            Err(e)
-                if e.downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+            Err(e) if is_missing(&e) => {}
             Err(e) => return Err(e),
         }
         self.ctx.check()?;
         // FTP has no conditional rename. Never delete the old destination to make RNTO succeed.
         ftp.rename(&self.stage, &self.destination).context("FTP publication could not be confirmed; inspect the destination before retrying. The client did not delete it or retry the rename")?;
         self.committed = true;
-        let _ = ftp.rmdir(&self.stage_dir);
+        if ftp.rmdir(&self.stage_dir).is_ok()
+            && let Some(ftp) = self.ftp.take()
+        {
+            self.fs.idle.put(ftp);
+        }
         Ok(())
     }
 }
@@ -446,7 +517,7 @@ impl Drop for Writer {
         if !self.committed {
             self.ftp.take();
             // A new control connection avoids stale transfer replies after cancellation.
-            if let Ok(mut ftp) = self.fs.session(&Context::default()) {
+            if let Ok(mut ftp) = self.fs.login(&Context::default()) {
                 let _ = ftp.rm(&self.stage);
                 let _ = ftp.rmdir(&self.stage_dir);
             }

@@ -16,15 +16,29 @@ import zipfile
 
 import paramiko
 from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.filesystems import AbstractedFS
 from pyftpdlib.handlers import FTPHandler
 from pyftpdlib.servers import FTPServer
 
 
+class SummaryLine(AbstractedFS):
+    def format_list(self, basedir, listing, ignore_err=True):
+        yield b"total 42\r\n"  # Some Unix servers pass on this line of `ls -l`.
+        yield from super().format_list(basedir, listing, ignore_err)
+
+
 class TestFTPHandler(FTPHandler):
+    abstracted_fs = SummaryLine
     machine_listings = True
     lost_renames = 0
+    logins = 0
+    uploads = 0
+
+    def on_login(self, username):
+        type(self).logins += 1
 
     def on_file_received(self, file):
+        type(self).uploads += 1
         if Path(self.fs.root, "fault-truncate-upload").exists():
             with open(file, "r+b") as upload:
                 upload.truncate(3)
@@ -140,6 +154,8 @@ class Files(paramiko.SFTPServerInterface):
 
 
 class Server(paramiko.ServerInterface):
+    helpers = 0
+
     def check_auth_password(self, username, password):
         return paramiko.AUTH_SUCCESSFUL if (username, password) == ("test", "test-password") else paramiko.AUTH_FAILED
 
@@ -166,6 +182,8 @@ class Server(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
     def check_channel_exec_request(self, channel, command):
+        type(self).helpers += 1
+
         def run():
             # The only test commands are the application's fixed Python helper.
             process = subprocess.Popen(command.decode(), shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -200,7 +218,7 @@ class Server(paramiko.ServerInterface):
         return True
 
 
-def ssh_server(root, key, allow_sftp=True):
+def ssh_server(root, *keys, allow_sftp=True):
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
@@ -216,7 +234,8 @@ def ssh_server(root, key, allow_sftp=True):
             def serve(connection=connection):
                 transport = paramiko.Transport(connection)
                 transports.append(transport)
-                transport.add_server_key(key)
+                for key in keys:
+                    transport.add_server_key(key)
                 if allow_sftp:
                     transport.set_subsystem_handler("sftp", paramiko.SFTPServer, Files, root=root)
                 try:
@@ -262,23 +281,40 @@ def main():
         (home / ".ssh").mkdir(parents=True)
         client_key.write_private_key_file(str(home / ".ssh/id_rsa"))
         (home / ".ssh/known_hosts").write_text(f"[127.0.0.1]:{helper_port} {host_key.get_name()} {host_key.get_base64()}\n[127.0.0.1]:{port} {host_key.get_name()} {host_key.get_base64()}\n[localhost]:{port} {host_key.get_name()} {paramiko.RSAKey.generate(2048).get_base64()}\n")
+        # known_hosts has only the RSA key, but the client prefers the other one.
+        two_keys, two_keys_transports = ssh_server(root, host_key, paramiko.ECDSAKey.generate())
+        with (home / ".ssh/known_hosts").open("a") as known:
+            known.write(f"[127.0.0.1]:{two_keys.getsockname()[1]} {host_key.get_name()} {host_key.get_base64()}\n")
         unknown, unknown_transports = ssh_server(root, host_key)
         env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), MC_TEST_FTP=f"ftp://test@127.0.0.1:{ftp.address[1]}/", MC_TEST_SFTP=f"sftp://test@127.0.0.1:{port}{root}/", MC_TEST_SSH=f"ssh://test@127.0.0.1:{helper_port}{root}/", MC_TEST_UNKNOWN_SSH=f"ssh://test@127.0.0.1:{unknown.getsockname()[1]}/", MC_TEST_CHANGED_SSH=f"ssh://test@localhost:{port}/")
+        env["MC_TEST_ROOT"] = str(root)
         env["MC_TEST_MFA"] = f"ssh://mfa@127.0.0.1:{helper_port}{root}/"
+        env["MC_TEST_TWO_KEYS"] = f"ssh://test@127.0.0.1:{two_keys.getsockname()[1]}{root}/"
         env.pop("SSH_AUTH_SOCK", None)
         try:
             subprocess.run([executable, "remote_server_contracts", "--ignored", "--nocapture", "--test-threads=1"], env=env, check=True, timeout=180)
             assert not list(root.rglob(".mc-upload-*")), "staging files leaked"
+            print(f"FTP logins: {TestFTPHandler.logins}, uploads: {TestFTPHandler.uploads}, SSH helper processes: {Server.helpers}")
+            assert TestFTPHandler.logins <= 40, "Control connections are not reused"
+            assert Server.helpers <= 60, "Helper processes are not reused"
             assert TestFTPHandler.lost_renames == 1, "Unconfirmed rename was retried"
             TestFTPHandler.machine_listings = False  # Exercise legacy LIST fallback through the TUI.
-            subprocess.run([sys.executable, str(project / "tests/remote_terminal.py")], env=env, check=True, timeout=90)
+            sessions = [subprocess.Popen([sys.executable, str(project / "tests/remote_terminal.py"), key], env=env)
+                        for key in ["MC_TEST_FTP", "MC_TEST_SFTP", "MC_TEST_SSH"]]
+            try:
+                assert [s.wait(timeout=90) for s in sessions] == [0, 0, 0], "Remote terminal session failed"
+            finally:
+                for s in sessions:
+                    if s.poll() is None:
+                        s.kill()
             subprocess.run([sys.executable, str(project / "tests/jobs_terminal.py")], env=env, check=True, timeout=120)
         finally:
             ftp.close_all()
             ssh.close()
             unknown.close()
+            two_keys.close()
             helper.close()
-            for transport in transports + unknown_transports + helper_transports:
+            for transport in transports + unknown_transports + two_keys_transports + helper_transports:
                 transport.close()
     print("Remote FTP/SFTP/SSH protocol contracts passed")
 

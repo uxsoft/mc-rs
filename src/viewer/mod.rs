@@ -4,7 +4,11 @@ mod store;
 mod terminal;
 mod text;
 
-use crate::vfs::{Context, Kind, VfsPath};
+use crate::{
+    task::guard,
+    util::lock,
+    vfs::{Context, Kind, VfsPath},
+};
 use anyhow::{Context as _, Result};
 use crossterm::event::{KeyCode, KeyEvent, MouseEventKind};
 use image::DynamicImage;
@@ -59,11 +63,24 @@ impl Format {
         matches!(self, Self::Image | Self::Pdf)
     }
 }
+/// Only formats this build decodes. The short signatures of others, such as `P1`, and of BMP
+/// also start ordinary text, so a BMP needs a known header size as well.
+fn is_image(probe: &[u8]) -> bool {
+    use image::ImageFormat as F;
+    match image::guess_format(probe) {
+        Ok(F::Png | F::Jpeg | F::Gif | F::WebP | F::Tiff | F::Ico) => true,
+        Ok(F::Bmp) => probe.get(14..18).is_some_and(|size| {
+            [12, 16, 40, 52, 56, 64, 108, 124]
+                .contains(&u32::from_le_bytes(size.try_into().unwrap()))
+        }),
+        _ => false,
+    }
+}
 fn detect(name: &std::path::Path, probe: &[u8]) -> Format {
     if probe.windows(5).take(1024).any(|s| s == b"%PDF-") {
         return Format::Pdf;
     }
-    if image::guess_format(probe).is_ok() {
+    if is_image(probe) {
         return Format::Image;
     }
     if probe.contains(&0)
@@ -246,8 +263,8 @@ impl Viewer {
             let ctx = ctx.clone();
             let revision = revision.clone();
             std::thread::spawn(move || {
-                let outcome = load(path, &ctx, &source, &revision);
-                let mut state = source.lock().unwrap();
+                let outcome = guard(|| load(path, &ctx, &source, &revision));
+                let mut state = lock(&source);
                 if !ctx.cancel.load(Ordering::Relaxed) {
                     state.done = true;
                     if let Err(error) = outcome {
@@ -266,25 +283,26 @@ impl Viewer {
                 let mut cache = RenderCache::default();
                 let mut last = (u64::MAX, u64::MAX);
                 while ctx.check().is_ok() {
-                    let request = *desired.lock().unwrap();
+                    let request = *lock(&desired);
                     let rev = revision.load(Ordering::Acquire);
                     if last == (request.id, rev) {
                         std::thread::sleep(Duration::from_millis(30));
                         continue;
                     }
                     last = (request.id, rev);
-                    let state = source.lock().unwrap().clone();
-                    let rendered = render(request, &state, &mut cache, &picker, &ctx);
+                    let state = lock(&source).clone();
+                    let rendered = guard(|| render(request, &state, &mut cache, &picker, &ctx));
                     let reply = match rendered {
                         Ok(reply) => reply,
                         Err(error) => {
+                            cache = RenderCache::default(); // A panic may leave it half updated.
                             let mut reply = Reply::empty(request.id);
                             reply.error = Some(format!("{error:#}"));
                             reply
                         }
                     };
-                    if ctx.check().is_ok() && desired.lock().unwrap().id == request.id {
-                        *result.lock().unwrap() = Some(reply);
+                    if ctx.check().is_ok() && lock(&desired).id == request.id {
+                        *lock(&result) = Some(reply);
                     }
                 }
             });
@@ -302,16 +320,13 @@ impl Viewer {
         }
     }
     pub fn poll(&mut self) {
-        if let Some(reply) = self.result.lock().unwrap().take()
-            && reply.id == self.desired.lock().unwrap().id
+        if let Some(reply) = lock(&self.result).take()
+            && reply.id == lock(&self.desired).id
         {
             self.redraw |= self.current.image.is_some() || reply.image.is_some();
             self.current = reply;
         }
-        self.graphics = self
-            .source
-            .lock()
-            .unwrap()
+        self.graphics = lock(&self.source)
             .format
             .as_ref()
             .is_some_and(Format::graphics);
@@ -325,7 +340,7 @@ impl Viewer {
         self.current.image.is_some()
     }
     pub fn resize(&mut self, width: u16, height: u16) {
-        let mut request = self.desired.lock().unwrap();
+        let mut request = lock(&self.desired);
         let size = (width.max(1), height.saturating_sub(2).max(1));
         if (request.width, request.height) != size {
             request.width = size.0;
@@ -338,7 +353,7 @@ impl Viewer {
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
             return true;
         }
-        let mut r = self.desired.lock().unwrap();
+        let mut r = lock(&self.desired);
         let before = *r;
         let top = if r.id == self.current.id {
             self.current.top
@@ -415,13 +430,13 @@ impl Viewer {
         if area.height == 0 || area.width == 0 {
             return;
         }
-        let source = self.source.lock().unwrap().clone();
+        let source = lock(&self.source).clone();
         let format = source.format.as_ref().map_or("Loading", Format::label);
         let rendering = source.done
             && source.error.is_none()
             && self.current.error.is_none()
             && source.format.as_ref().is_some_and(Format::graphics)
-            && (self.current.image.is_none() || self.current.id != self.desired.lock().unwrap().id);
+            && (self.current.image.is_none() || self.current.id != lock(&self.desired).id);
         let progress = if rendering {
             " · Rendering…".into()
         } else if source.done {
@@ -429,8 +444,8 @@ impl Viewer {
         } else {
             format!(
                 " · Loading {}/{}",
-                crate::ui::size(source.bytes),
-                crate::ui::size(source.total)
+                crate::util::size(source.bytes),
+                crate::util::size(source.total)
             )
         };
         let position = if self.current.pages > 0 {
@@ -514,15 +529,15 @@ fn load(path: VfsPath, ctx: &Context, shared: &Mutex<Source>, revision: &AtomicU
         metadata.kind == Kind::File,
         "Only regular files can be viewed"
     );
-    shared.lock().unwrap().total = metadata.size;
+    lock(shared).total = metadata.size;
     let mut reader = BufReader::with_capacity(64 * 1024, path.fs.open_read(&path.path, ctx)?);
     let format = detect(&path.path, reader.fill_buf()?);
-    shared.lock().unwrap().format = Some(format.clone());
+    lock(shared).format = Some(format.clone());
     revision.fetch_add(1, Ordering::Release);
     match &format {
         Format::Text | Format::Code(_) | Format::Binary => {
             let store = Arc::new(Mutex::new(Store::new()?));
-            shared.lock().unwrap().store = Some(store.clone());
+            lock(shared).store = Some(store.clone());
             if format == Format::Binary {
                 let mut offset = 0u64;
                 loop {
@@ -553,18 +568,18 @@ fn load(path: VfsPath, ctx: &Context, shared: &Mutex<Source>, revision: &AtomicU
                         });
                     }
                     value.push_str("│\n");
-                    store.lock().unwrap().write(&value, Ink::default(), None)?;
+                    lock(&store).write(&value, Ink::default(), None)?;
                     offset += n as u64;
                     if offset.is_multiple_of(65536) || n < 16 {
-                        shared.lock().unwrap().bytes = offset;
+                        lock(shared).bytes = offset;
                         revision.fetch_add(1, Ordering::Release);
                     }
                 }
-                shared.lock().unwrap().bytes = offset;
+                lock(shared).bytes = offset;
             } else {
                 index_text(&mut reader, &format, &store, ctx, shared, revision)?;
             }
-            store.lock().unwrap().finish()?;
+            lock(&store).finish()?;
         }
         _ => {
             let mut file = tempfile::tempfile().context("Create private viewer snapshot")?;
@@ -577,7 +592,7 @@ fn load(path: VfsPath, ctx: &Context, shared: &Mutex<Source>, revision: &AtomicU
                 }
                 file.write_all(&buffer[..n])
                     .context("Write viewer snapshot (check free temporary disk space)")?;
-                shared.lock().unwrap().bytes += n as u64;
+                lock(shared).bytes += n as u64;
                 revision.fetch_add(1, Ordering::Release);
             }
             file.flush()?;
@@ -587,7 +602,7 @@ fn load(path: VfsPath, ctx: &Context, shared: &Mutex<Source>, revision: &AtomicU
                 file.seek(SeekFrom::Start(0))?;
                 let store = Arc::new(Mutex::new(Store::new()?));
                 {
-                    let mut state = shared.lock().unwrap();
+                    let mut state = lock(shared);
                     state.store = Some(store.clone());
                     state.note = Some("Plain text: Markdown styling limit exceeded".into());
                     state.bytes = 0;
@@ -600,9 +615,9 @@ fn load(path: VfsPath, ctx: &Context, shared: &Mutex<Source>, revision: &AtomicU
                     shared,
                     revision,
                 )?;
-                store.lock().unwrap().finish()?;
+                lock(&store).finish()?;
             } else {
-                shared.lock().unwrap().snapshot = Some(Arc::new(Snapshot::new(file)?));
+                lock(shared).snapshot = Some(Arc::new(Snapshot::new(file)?));
             }
         }
     }
@@ -632,7 +647,7 @@ fn index_text(
         let value = String::from_utf8_lossy(&bytes);
         let ends = bytes.ends_with(b"\n");
         let too_long = long_line || bytes.len() >= LINE_LIMIT;
-        let mut store = store.lock().unwrap();
+        let mut store = lock(store);
         if !too_long && let Some(h) = &mut highlighter {
             text::highlight(&mut store, &value, h)?;
         } else {
@@ -640,13 +655,13 @@ fn index_text(
         }
         drop(store);
         if too_long && syntax.is_some() {
-            shared.lock().unwrap().note = Some("Very long lines use plain styling".into());
+            lock(shared).note = Some("Very long lines use plain styling".into());
             if ends {
                 highlighter = syntax.map(text::highlighter);
             }
         }
         long_line = too_long && !ends;
-        shared.lock().unwrap().bytes += bytes.len() as u64;
+        lock(shared).bytes += bytes.len() as u64;
         revision.fetch_add(1, Ordering::Release);
     }
     Ok(())
@@ -704,7 +719,7 @@ fn render(
         return Ok(reply);
     };
     if let Some(store) = &source.store {
-        let mut store = store.lock().unwrap();
+        let mut store = lock(store);
         text_view(&mut reply, &mut store, r, !matches!(format, Format::Binary))?;
     } else if let Some(snapshot) = &source.snapshot {
         match format {
@@ -1089,6 +1104,26 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    #[test]
+    fn text_that_resembles_an_image_signature_stays_text() {
+        for text in [
+            "BMW owners manual, second edition",
+            "P1 is urgent",
+            "P6\n",
+            "qoif notes",
+        ] {
+            assert_ne!(
+                detect("notes.txt".as_ref(), text.as_bytes()),
+                Format::Image,
+                "{text}"
+            );
+        }
+        let mut bmp = std::io::Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        assert_eq!(detect("picture".as_ref(), bmp.get_ref()), Format::Image);
     }
     #[test]
     fn signatures_take_precedence_and_text_detects_names_and_shebangs() {
@@ -1565,8 +1600,8 @@ mod tests {
         }
     }
     impl crate::vfs::FileSystem for StreamingFs {
-        fn id(&self) -> String {
-            "viewer-test".into()
+        fn id(&self) -> &str {
+            "viewer-test"
         }
         fn label(&self, path: &Path) -> String {
             path.display().to_string()

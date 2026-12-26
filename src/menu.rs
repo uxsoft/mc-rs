@@ -1,9 +1,38 @@
-//! Fixed application menus; labels, shortcuts, and actions share one definition.
+//! Fixed application menus. Keys, function buttons, menus, and the mouse all produce
+//! the same actions.
 use crate::panel::Sort;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
-    Function(u8),
+    Help,
+    Rename,
+    View,
+    Edit,
+    Copy,
+    Move,
+    Mkdir,
+    Delete,
+    Menu,
+    Quit,
+    /// Enter a directory or archive, or view a file.
+    Open,
+    Parent,
+    SwitchPanel,
+    SwapPanels,
+    /// Show this panel's directory in the other panel.
+    MirrorPanel,
+    /// Open the highlighted directory in the other panel.
+    OpenInOther,
+    Step(isize),
+    Page(isize),
+    Top,
+    Bottom,
+    /// Move within the visible rows: 0 top, 1 middle, 2 bottom.
+    Screen(usize),
+    Toggle,
+    Select,
+    Unselect,
+    Invert,
     Sort(Sort),
     Hidden,
     Refresh,
@@ -13,10 +42,38 @@ pub enum Action {
     Find,
     Jobs,
 }
+impl Action {
+    pub fn function(key: u8) -> Option<Self> {
+        Some(match key {
+            1 => Self::Help,
+            2 => Self::Rename,
+            3 => Self::View,
+            4 => Self::Edit,
+            5 => Self::Copy,
+            6 => Self::Move,
+            7 => Self::Mkdir,
+            8 => Self::Delete,
+            9 => Self::Menu,
+            10 => Self::Quit,
+            _ => return None,
+        })
+    }
+}
+/// Labels of the function-key bar, F1 to F10.
+pub const FUNCTIONS: [&str; 10] = [
+    "Help", "Rename", "View", "Edit", "Copy", "Move", "Mkdir", "Delete", "Menu", "Quit",
+];
 pub struct Item {
     pub label: &'static str,
     pub shortcut: &'static str,
     pub action: Action,
+}
+const fn item(label: &'static str, shortcut: &'static str, action: Action) -> Item {
+    Item {
+        label,
+        shortcut,
+        action,
+    }
 }
 pub struct Menu {
     pub label: &'static str,
@@ -28,128 +85,52 @@ pub struct State {
     pub cursor: usize,
     pub offset: usize,
 }
+impl State {
+    pub fn open(category: usize) -> Self {
+        Self {
+            category,
+            ..Default::default()
+        }
+    }
+}
 pub const MENUS: &[Menu] = &[
     Menu {
         label: "File",
         items: &[
-            Item {
-                label: "Copy…",
-                shortcut: "F5",
-                action: Action::Function(5),
-            },
-            Item {
-                label: "Move…",
-                shortcut: "F6",
-                action: Action::Function(6),
-            },
-            Item {
-                label: "Create directory…",
-                shortcut: "F7",
-                action: Action::Function(7),
-            },
-            Item {
-                label: "Delete…",
-                shortcut: "F8",
-                action: Action::Function(8),
-            },
-            Item {
-                label: "Background jobs",
-                shortcut: "",
-                action: Action::Jobs,
-            },
-            Item {
-                label: "Rename in place…",
-                shortcut: "F2",
-                action: Action::Function(2),
-            },
-            Item {
-                label: "Quit",
-                shortcut: "F10",
-                action: Action::Function(10),
-            },
+            item("Copy…", "F5", Action::Copy),
+            item("Move…", "F6", Action::Move),
+            item("Create directory…", "F7", Action::Mkdir),
+            item("Delete…", "F8", Action::Delete),
+            item("Background jobs", "", Action::Jobs),
+            item("Rename in place…", "F2", Action::Rename),
+            item("Quit", "F10", Action::Quit),
         ],
     },
     Menu {
         label: "View",
         items: &[
-            Item {
-                label: "View file",
-                shortcut: "F3",
-                action: Action::Function(3),
-            },
-            Item {
-                label: "Edit file",
-                shortcut: "F4",
-                action: Action::Function(4),
-            },
-            Item {
-                label: "Sort by name",
-                shortcut: "",
-                action: Action::Sort(Sort::Name),
-            },
-            Item {
-                label: "Sort by size",
-                shortcut: "",
-                action: Action::Sort(Sort::Size),
-            },
-            Item {
-                label: "Sort by modified",
-                shortcut: "",
-                action: Action::Sort(Sort::Modified),
-            },
-            Item {
-                label: "Show hidden files",
-                shortcut: "Alt+.",
-                action: Action::Hidden,
-            },
-            Item {
-                label: "Refresh",
-                shortcut: "Ctrl+R",
-                action: Action::Refresh,
-            },
+            item("View file", "F3", Action::View),
+            item("Edit file", "F4", Action::Edit),
+            item("Sort by name", "", Action::Sort(Sort::Name)),
+            item("Sort by size", "", Action::Sort(Sort::Size)),
+            item("Sort by modified", "", Action::Sort(Sort::Modified)),
+            item("Show hidden files", "Alt+.", Action::Hidden),
+            item("Refresh", "Ctrl+R", Action::Refresh),
         ],
     },
     Menu {
         label: "Go",
         items: &[
-            Item {
-                label: "Go to directory…",
-                shortcut: "Alt+C",
-                action: Action::Goto,
-            },
-            Item {
-                label: "Find filename…",
-                shortcut: "Alt+?",
-                action: Action::Find,
-            },
-            Item {
-                label: "FTP connection…",
-                shortcut: "",
-                action: Action::Connect("ftp://"),
-            },
-            Item {
-                label: "SFTP connection…",
-                shortcut: "",
-                action: Action::Connect("sftp://"),
-            },
-            Item {
-                label: "SSH connection…",
-                shortcut: "",
-                action: Action::Connect("ssh://"),
-            },
-            Item {
-                label: "Local directory",
-                shortcut: "",
-                action: Action::Local,
-            },
+            item("Go to directory…", "Alt+C", Action::Goto),
+            item("Find filename…", "Alt+?", Action::Find),
+            item("FTP connection…", "", Action::Connect("ftp://")),
+            item("SFTP connection…", "", Action::Connect("sftp://")),
+            item("SSH connection…", "", Action::Connect("ssh://")),
+            item("Local directory", "", Action::Local),
         ],
     },
     Menu {
         label: "Help",
-        items: &[Item {
-            label: "Keyboard shortcuts",
-            shortcut: "F1",
-            action: Action::Function(1),
-        }],
+        items: &[item("Keyboard shortcuts", "F1", Action::Help)],
     },
 ];

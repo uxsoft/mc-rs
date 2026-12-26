@@ -7,8 +7,11 @@ use ssh2::{
 use std::io::{BufRead, BufReader, SeekFrom};
 
 pub(super) struct Ssh {
+    id: String,
     config: super::config::Config,
     endpoint: Endpoint,
+    /// A running helper for short operations. Open files use processes of their own.
+    idle: Idle<Rpc>,
     session: Session,
     sftp: Option<Arc<Sftp>>,
 }
@@ -28,28 +31,64 @@ impl Ssh {
             None
         };
         Ok(Self {
+            id: endpoint.id(),
             config,
             endpoint,
+            idle: Idle::default(),
             session,
             sftp,
         })
     }
-    fn rpc(&self, value: Value, ctx: &Context) -> Result<Rpc> {
+    fn helper(&self, ctx: &Context) -> Result<Rpc> {
         ctx.check()?;
         let mut channel = self.session.channel_session()?;
         // Only constant source is interpolated into the command. User data is JSON on stdin.
         let source = include_str!("helper.py").replace('\'', "'\\''");
         channel.exec(&format!("python3 -u -c '{source}'"))?;
-        let mut rpc = Rpc {
+        Ok(Rpc {
             channel: BufReader::new(channel),
             ctx: ctx.clone(),
             staging: None,
-        };
+            in_sync: true,
+        })
+    }
+    /// Start a helper that serves one open file until it is dropped.
+    fn rpc(&self, value: Value, ctx: &Context) -> Result<Rpc> {
+        let mut rpc = self.helper(ctx)?;
         rpc.send(value)?;
         Ok(rpc)
     }
-    fn call(&self, value: Value, ctx: &Context) -> Result<Value> {
-        self.rpc(value, ctx)?.receive()
+    /// Exchange a short operation with the shared helper.
+    fn with<T>(
+        &self,
+        mutation: bool,
+        value: Value,
+        ctx: &Context,
+        f: impl FnOnce(&mut Rpc) -> Result<T>,
+    ) -> Result<T> {
+        ctx.check()?;
+        let mut rpc = match self.idle.take(mutation, |rpc| {
+            rpc.ctx = ctx.clone();
+            rpc.send(json!({"op":"ping", "path":""}))?;
+            rpc.receive().map(|_| ())
+        }) {
+            Some(rpc) => rpc,
+            None => self.helper(ctx)?,
+        };
+        rpc.ctx = ctx.clone();
+        rpc.send(value)?;
+        let result = f(&mut rpc);
+        if rpc.in_sync {
+            rpc.ctx = Context::default(); // Do not keep the caller's password channel alive.
+            self.idle.put(rpc);
+        }
+        result
+    }
+    fn query(&self, value: Value, ctx: &Context) -> Result<Value> {
+        self.with(false, value, ctx, Rpc::receive)
+    }
+    fn mutate(&self, value: Value, ctx: &Context) -> Result<()> {
+        self.with(true, value, ctx, Rpc::receive).map(|_| ())
     }
 }
 fn ssh_error(error: ssh2::Error) -> anyhow::Error {
@@ -99,8 +138,8 @@ impl Info {
     }
 }
 impl FileSystem for Ssh {
-    fn id(&self) -> String {
-        self.endpoint.id()
+    fn id(&self) -> &str {
+        &self.id
     }
     fn label(&self, path: &Path) -> String {
         self.endpoint.label(path)
@@ -126,7 +165,7 @@ impl FileSystem for Ssh {
         if let Some(sftp) = &self.sftp {
             sftp.setstat(Path::new(&wire_path(path)?), file_stat(metadata))?;
         } else {
-            self.call(json!({"op":"set_metadata","path":wire_path(path)?,"mode":permission_mode(metadata),"modified":metadata.modified.duration_since(SystemTime::UNIX_EPOCH)?.as_secs()}),ctx)?;
+            self.mutate(json!({"op":"set_metadata","path":wire_path(path)?,"mode":permission_mode(metadata),"modified":metadata.modified.duration_since(SystemTime::UNIX_EPOCH)?.as_secs()}),ctx)?;
         }
         Ok(())
     }
@@ -144,7 +183,7 @@ impl FileSystem for Ssh {
             ))
         } else {
             Ok(serde_json::from_value::<Info>(
-                self.call(json!({"op":"metadata", "path":path, "follow":follow}), ctx)?,
+                self.query(json!({"op":"metadata", "path":path, "follow":follow}), ctx)?,
             )?
             .metadata())
         }
@@ -195,23 +234,25 @@ impl FileSystem for Ssh {
                 #[serde(flatten)]
                 info: Info,
             }
-            let mut rpc = self.rpc(json!({"op":"list_stream","path":path}), ctx)?;
-            let mut count = 0;
-            loop {
-                let value = rpc.receive()?;
-                if value.is_null() {
-                    break;
+            let request = json!({"op":"list_stream", "path":path});
+            self.with(false, request, ctx, |rpc| {
+                let mut count = 0;
+                loop {
+                    let value = rpc.receive()?;
+                    if value.is_null() {
+                        return Ok(());
+                    }
+                    rpc.in_sync = false; // Until the end marker, or an error, arrives.
+                    ensure!(count < 100_000, "Remote directory exceeds 100,000 entries");
+                    count += 1;
+                    let item: Item = serde_json::from_value(value)?;
+                    remote_name(&item.name)?;
+                    emit(DirEntry {
+                        name: item.name.into(),
+                        metadata: item.info.metadata(),
+                    })?;
                 }
-                ensure!(count < 100_000, "Remote directory exceeds 100,000 entries");
-                count += 1;
-                let item: Item = serde_json::from_value(value)?;
-                remote_name(&item.name)?;
-                emit(DirEntry {
-                    name: item.name.into(),
-                    metadata: item.info.metadata(),
-                })?;
-            }
-            Ok(())
+            })
         }
     }
 
@@ -276,7 +317,7 @@ impl FileSystem for Ssh {
         if let Some(sftp) = &self.sftp {
             sftp.mkdir(Path::new(&path), 0o755)?;
         } else {
-            self.call(json!({"op":"mkdir", "path":path}), ctx)?;
+            self.mutate(json!({"op":"mkdir", "path":path}), ctx)?;
         }
         Ok(())
     }
@@ -291,7 +332,7 @@ impl FileSystem for Ssh {
                 sftp.unlink(Path::new(&path))?;
             }
         } else {
-            self.call(
+            self.mutate(
                 json!({"op":"remove", "path":path, "directory":directory}),
                 ctx,
             )?;
@@ -308,7 +349,7 @@ impl FileSystem for Ssh {
             )?;
             Ok(())
         } else {
-            bail!("SSH helper moves use safe copy and remove")
+            self.rename_in_place(from, to, ctx)
         }
     }
     fn rename_in_place(&self, from: &Path, to: &Path, ctx: &Context) -> Result<()> {
@@ -317,7 +358,7 @@ impl FileSystem for Ssh {
                 .rename(from, to, ctx)
                 .context("SFTP rename failed; inspect both names before retrying");
         }
-        self.call(
+        self.mutate(
             json!({"op":"rename", "path":wire_path(from)?, "to":wire_path(to)?}),
             ctx,
         )
@@ -331,7 +372,7 @@ impl FileSystem for Ssh {
             Ok(sftp.readlink(Path::new(&path))?)
         } else {
             Ok(serde_json::from_value::<String>(
-                self.call(json!({"op":"readlink", "path":path}), ctx)?,
+                self.query(json!({"op":"readlink", "path":path}), ctx)?,
             )?
             .into())
         }
@@ -363,7 +404,7 @@ impl FileSystem for Ssh {
             }
         } else {
             Ok(serde_json::from_value::<String>(
-                self.call(json!({"op":"canonical", "path":path}), &Context::default())?,
+                self.query(json!({"op":"canonical", "path":path}), &Context::default())?,
             )?
             .into())
         }
@@ -433,7 +474,10 @@ impl WriteHandle for SftpWriter {
             self.file.as_mut().unwrap().stat()?.size == Some(self.written),
             "SFTP server stored an unexpected byte count; destination was not published"
         );
-        self.file.as_mut().unwrap().setstat(file_stat(metadata))?;
+        let mut stat = file_stat(metadata);
+        // Staging files are private; a source without a mode gets the usual one.
+        stat.perm = stat.perm.or(Some(0o644));
+        self.file.as_mut().unwrap().setstat(stat)?;
         self.file.take().unwrap().close()?;
         self.ctx.check()?;
         let flags = if self.overwrite {
@@ -458,10 +502,13 @@ struct Rpc {
     channel: BufReader<ssh2::Channel>,
     ctx: Context,
     staging: Option<String>,
+    /// Every request sent so far was answered completely.
+    in_sync: bool,
 }
 impl Rpc {
     fn send(&mut self, value: Value) -> Result<()> {
         self.ctx.check()?;
+        self.in_sync = false;
         serde_json::to_writer(self.channel.get_mut(), &value)?;
         self.channel.get_mut().write_all(b"\n")?;
         self.channel.get_mut().flush()?;
@@ -483,6 +530,7 @@ impl Rpc {
         let value: Value = serde_json::from_str(&line).context(
             "Invalid SSH helper response; noninteractive shell startup must not write to stdout",
         )?;
+        self.in_sync = true;
         if let Some(error) = value.get("error").and_then(Value::as_str) {
             if value.get("missing").and_then(Value::as_bool) == Some(true) {
                 return Err(missing());
@@ -550,7 +598,9 @@ impl WriteHandle for Rpc {
         self.ctx.check()?;
         (|| {
             self.send(json!({"commit":true, "size":metadata.size, "mode":permission_mode(metadata), "modified":metadata.modified.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_secs())}))?;
-            self.receive()
+            // The helper reports in while a slow disk flushes a large file.
+            while self.receive()?.get("wait").is_some() {}
+            anyhow::Ok(())
         })().context("SSH publication could not be confirmed; inspect the destination before retrying. The commit was not retried")?;
         Ok(())
     }
@@ -567,14 +617,28 @@ fn connect_session(
     ctx: &Context,
     route: &mut Vec<String>,
 ) -> Result<Session> {
-    use base64::Engine;
     let endpoint = &config.endpoint;
     ensure!(
         route.len() < 8 && !route.contains(&endpoint.authority()),
         "SSH jump loop or more than 8 hops"
     );
     route.push(endpoint.authority());
-    let transport = if let Some(jumps) = &config.jump {
+    let (session, known) = open_session(config, ctx, route)?;
+    authenticate(config, ctx, session, known)
+}
+/// Whether the user must still confirm the host key.
+#[derive(PartialEq)]
+enum HostKey {
+    Trusted,
+    Unknown,
+}
+fn transport(
+    config: &super::config::Config,
+    ctx: &Context,
+    route: &mut Vec<String>,
+) -> Result<TcpStream> {
+    let endpoint = &config.endpoint;
+    if let Some(jumps) = &config.jump {
         let (prefix, last) = jumps
             .rsplit_once(',')
             .map_or((None, jumps.as_str()), |(p, l)| (Some(p), l));
@@ -591,48 +655,117 @@ fn connect_session(
         }
         let parent = connect_session(&hop, ctx, route)?;
         let channel = parent.channel_direct_tcpip(&endpoint.host, endpoint.port, None)?;
-        tunnel(parent, channel)?
+        tunnel(parent, channel)
     } else {
-        socket(endpoint, ctx)?
-    };
-    let mut session = Session::new()?;
-    session.set_timeout(TIMEOUT.as_millis() as u32);
-    session.set_tcp_stream(transport);
-    session.handshake()?;
-    ctx.check()?;
-    let mut known = session.known_hosts()?;
-    let known_file = home()?.join(".ssh/known_hosts");
-    if known_file.exists() {
-        known.read_file(&known_file, KnownHostFileKind::OpenSSH)?;
+        socket(endpoint, ctx)
     }
-    let (key, _) = session
-        .host_key()
-        .context("SSH server supplied no host key")?;
-    match known.check_port(&endpoint.host, endpoint.port, key) {
-        CheckResult::Match => {}
-        CheckResult::Mismatch => bail!(
-            "SSH host key changed for {}. Verify its identity before updating {}",
-            endpoint.authority(),
-            known_file.display()
-        ),
-        CheckResult::NotFound => {
-            ensure!(
-                config.allow_unknown,
-                "SSH host is not trusted; StrictHostKeyChecking yes requires a matching known_hosts entry"
-            );
-            ensure!(
-                ctx.auth.is_some(),
-                "SSH host is not trusted: {}",
-                endpoint.authority()
-            );
-            let hash = session
-                .host_key_hash(ssh2::HashType::Sha256)
-                .context("SSH fingerprint unavailable")?;
-            let fingerprint = base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash);
-            let answer=ctx.prompt(&format!("{}\nUnknown host · SHA256:{fingerprint}\nVerify this fingerprint independently. Trust lasts for this connection only.",endpoint.label(Path::new("/"))), false,true)?;
-            ensure!(answer.as_str() == "trust", "SSH host trust cancelled");
+}
+/// Connect and compare the server's key with known_hosts. A server has one key per
+/// algorithm and offers only one of them, so a mismatch may just mean that known_hosts has
+/// another of its keys. Ask for those algorithms, as OpenSSH does, and accept only an
+/// exact match.
+fn open_session(
+    config: &super::config::Config,
+    ctx: &Context,
+    route: &[String],
+) -> Result<(Session, HostKey)> {
+    let endpoint = &config.endpoint;
+    let known_file = home()?.join(".ssh/known_hosts");
+    let attempt = |algorithms: Option<&str>| -> Result<(Session, CheckResult, Vec<String>)> {
+        let transport = transport(config, ctx, &mut route.to_vec())?;
+        let mut session = Session::new()?;
+        session.set_timeout(TIMEOUT.as_millis() as u32);
+        if let Some(algorithms) = algorithms {
+            session.method_pref(ssh2::MethodType::HostKey, algorithms)?;
         }
-        _ => bail!("SSH known_hosts check failed"),
+        session.set_tcp_stream(transport);
+        session.handshake()?;
+        ctx.check()?;
+        let mut known = session.known_hosts()?;
+        if known_file.exists() {
+            known.read_file(&known_file, KnownHostFileKind::OpenSSH)?;
+        }
+        let (key, _) = session
+            .host_key()
+            .context("SSH server supplied no host key")?;
+        let offered = key_type(key);
+        let check = known.check_port(&endpoint.host, endpoint.port, key);
+        let mut others: Vec<String> = known
+            .hosts()?
+            .iter()
+            .filter_map(|host| {
+                use base64::Engine;
+                let key = base64::engine::general_purpose::STANDARD
+                    .decode(host.key())
+                    .ok()?;
+                key_type(&key)
+            })
+            .filter(|kind| Some(kind) != offered.as_ref())
+            .collect();
+        others.sort();
+        others.dedup();
+        Ok((session, check, others))
+    };
+    let (session, check, others) = attempt(None)?;
+    match check {
+        CheckResult::Match => return Ok((session, HostKey::Trusted)),
+        CheckResult::NotFound => return Ok((session, HostKey::Unknown)),
+        CheckResult::Failure => bail!("SSH known_hosts check failed"),
+        CheckResult::Mismatch => drop(session),
+    }
+    for kind in others {
+        ctx.check()?;
+        let algorithms = if kind == "ssh-rsa" {
+            "rsa-sha2-512,rsa-sha2-256,ssh-rsa"
+        } else {
+            &kind
+        };
+        // The handshake fails if the server has no key of this type.
+        if let Ok((session, CheckResult::Match, _)) = attempt(Some(algorithms)) {
+            return Ok((session, HostKey::Trusted));
+        }
+    }
+    bail!(
+        "SSH host key changed for {}. Verify its identity before updating {}",
+        endpoint.authority(),
+        known_file.display()
+    )
+}
+/// The algorithm name at the start of an SSH public key blob.
+fn key_type(blob: &[u8]) -> Option<String> {
+    let length = u32::from_be_bytes(blob.get(..4)?.try_into().ok()?) as usize;
+    let name = blob.get(4..4usize.checked_add(length)?)?;
+    let name = std::str::from_utf8(name).ok()?;
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-@.".contains(&b)))
+    .then(|| name.to_owned())
+}
+fn authenticate(
+    config: &super::config::Config,
+    ctx: &Context,
+    session: Session,
+    host_key: HostKey,
+) -> Result<Session> {
+    use base64::Engine;
+    let endpoint = &config.endpoint;
+    if host_key == HostKey::Unknown {
+        ensure!(
+            config.allow_unknown,
+            "SSH host is not trusted; StrictHostKeyChecking yes requires a matching known_hosts entry"
+        );
+        ensure!(
+            ctx.auth.is_some(),
+            "SSH host is not trusted: {}",
+            endpoint.authority()
+        );
+        let hash = session
+            .host_key_hash(ssh2::HashType::Sha256)
+            .context("SSH fingerprint unavailable")?;
+        let fingerprint = base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash);
+        let answer=ctx.prompt(&format!("{}\nUnknown host · SHA256:{fingerprint}\nVerify this fingerprint independently. Trust lasts for this connection only.",endpoint.label(Path::new("/"))), false,true)?;
+        ensure!(answer.as_str() == "trust", "SSH host trust cancelled");
     }
     if !config.identities_only {
         let _ = session.userauth_agent(&endpoint.user);

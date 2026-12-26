@@ -74,6 +74,11 @@ class Terminal:
             assert time.monotonic() < until, self.output[-5000:]
             self.pump(.05)
 
+    def prompt(self, text):
+        """Wait for a prompt. It ignores input for its first 400 ms."""
+        self.wait_for(text)
+        self.pump(.6)
+
     def wait_exit(self, timeout=5):
         until = time.monotonic() + timeout
         while self.status is None:
