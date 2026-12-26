@@ -42,6 +42,11 @@ opt-level = 3
 [profile.dev.package.tiny-skia]
 opt-level = 3
 
+[features]
+# Build OpenSSL into the program, so that it runs where OpenSSL 3 isn't installed.
+# The release builds for Linux and macOS use this. Windows doesn't need OpenSSL.
+vendored-openssl = ["ssh2/vendored-openssl"]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

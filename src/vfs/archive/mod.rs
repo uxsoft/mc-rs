@@ -643,8 +643,9 @@ mod tests {
             });
         }
         assert_eq!(index.hidden, 5);
-        let names: Vec<_> = index.entries.keys().map(|p| p.to_str().unwrap()).collect();
-        assert_eq!(names, ["", "a", "dir", "dir/x", "link"]);
+        // Compare paths, not strings: Windows joins with a backslash.
+        let names: Vec<_> = index.entries.keys().map(|p| p.as_path()).collect();
+        assert_eq!(names, ["", "a", "dir", "dir/x", "link"].map(Path::new));
         assert_eq!(index.entries[Path::new("dir/x")].member, Some(6));
     }
 }

@@ -12,13 +12,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Ubuntu 22.04 keeps the Linux programs compatible with glibc 2.35.
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
+            features: --features vendored-openssl
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
+            features: --features vendored-openssl
           - os: macos-15
             target: aarch64-apple-darwin
+            features: --features vendored-openssl
           - os: windows-2025
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
@@ -63,9 +67,12 @@ jobs:
         run: python .github/scripts/set_ci_version.py
       - run: cargo fmt --check
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-      - run: cargo clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
-      - run: cargo test --locked --target ${{ matrix.target }}
-      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: cargo clippy --locked --all-targets --target ${{ matrix.target }} ${{ matrix.features }} -- -D warnings
+      - run: cargo test --locked --target ${{ matrix.target }} ${{ matrix.features }}
+      - run: cargo build --locked --release --target ${{ matrix.target }} ${{ matrix.features }}
+      - name: Check that the program needs only system libraries
+        if: runner.os != 'Windows'
+        run: .github/scripts/check_portable.sh "target/${{ matrix.target }}/release/mc-rs"
       - name: Linux terminal smoke test
         if: runner.os == 'Linux'
         env:
@@ -81,6 +88,7 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
+          MC_TEST_CARGO_ARGS: ${{ matrix.features }} # test the bundled OpenSSL
           MC_TEST_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/mc-rs
         run: |
           sudo apt-get install -y openssh-server
@@ -143,7 +151,7 @@ jobs:
     name: Publish to crates.io
     needs: native
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     concurrency:
       group: crates-io-publish
       cancel-in-progress: false
@@ -164,7 +172,7 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: . -> target
-          shared-key: native-ubuntu-24.04-x86_64-unknown-linux-gnu
+          shared-key: native-ubuntu-22.04-x86_64-unknown-linux-gnu
           env-vars: "CARGO CC CFLAGS CXX CMAKE RUST PKG_CONFIG OPENSSL ImageVersion"
           cache-bin: false
           save-if: false

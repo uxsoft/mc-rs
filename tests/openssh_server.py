@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shlex
 import shutil
 import socket
 import subprocess
@@ -17,7 +18,7 @@ import time
 project = Path(__file__).resolve().parents[1]
 sshd = os.environ.get("MC_TEST_SSHD") or shutil.which("sshd") or "/usr/sbin/sshd"
 assert os.getuid() != 0, "Run this fixture as a normal user"
-output = subprocess.check_output(["cargo", "test", "--locked", "--test", "remote", "--no-run", "--message-format=json"], cwd=project, text=True)
+output = subprocess.check_output(["cargo", "test", "--locked", "--test", "remote", "--no-run", "--message-format=json", *shlex.split(os.environ.get("MC_TEST_CARGO_ARGS", ""))], cwd=project, text=True)
 artifacts = [json.loads(line) for line in output.splitlines()]
 binary = next(a["executable"] for a in artifacts if a.get("executable") and a["target"]["name"] == "remote")
 with tempfile.TemporaryDirectory(prefix="mc-openssh-") as tmp:
