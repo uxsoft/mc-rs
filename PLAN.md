@@ -1,7 +1,7 @@
-# mc — implementation plan and session handoff
+# mc-rs — implementation plan and session handoff
 
-Last updated: 2026-09-11
-Current phase: All twelve review fixes implemented and Linux regression checks passed. Hosted four-platform CI and live native-terminal visual checks have not been run for these changes. Earlier dated entries record historical behavior and checks, not current validation.
+Last updated: 2026-12-26
+Current phase: Full code review completed; its fixes and the module restructuring are implemented and pass all Linux x64 checks except `openssh_server.py`, which needs an sshd. Hosted four-platform CI has not been run for these changes. Findings, outcomes, and the roadmap are in [REVIEW.md](REVIEW.md). Earlier dated entries record historical behavior and checks, not current validation.
 
 ## Working agreement
 
@@ -13,18 +13,20 @@ Current phase: All twelve review fixes implemented and Linux regression checks p
 
 ## Product decisions confirmed by the user
 
-- Build a modern file manager in Rust and Ratatui; binary remains named `mc`.
+- Build a modern file manager in Rust and Ratatui; the package and binary are named `mc-rs`, the library `mc`.
 - Preserve MC shortcuts strictly for supported operations, including mouse support. Modernize the appearance with a restrained dark theme, clear panel focus, and a familiar function-key bar.
 - Prioritize everyday browsing, moving, copying, and deleting.
 - Initial scope: dual panels, navigation, sorting, selection, copy/move/delete, mkdir, filename search, external editor launching, and archives.
 - Platforms: Linux x86_64 and ARM64, macOS ARM64, Windows x86_64.
 - Support background file operations with progress and cancellation.
 - Delete dialog offers trash or permanent deletion; trash is the default.
-- F3 and View file open the read-only built-in viewer for local, remote, and archive files. Enter/double-click retain external `cat` (also required on Windows); F4 retains the external editor. No built-in editor.
+- F3 and View file open the read-only built-in viewer for local, remote, and archive files. Enter/double-click open the same viewer for regular files (decided 2026-12-26, replacing external `cat`); F4 retains the external editor. No built-in editor.
 - Viewer snapshots and indexes use private, automatically cleaned temporary disk storage, which can contain decrypted archive or remote content. Archive browsing caches keep their existing behavior.
 - Markdown styling is limited to inputs at most 1 MiB; larger Markdown files remain completely browsable as disk-backed plain text. This bounds parser input, not total RAM.
 - No MC shell functionality: no command prompt, persistent subshell, Ctrl+O shell switching, or command execution interface. Directly launching the viewer/editor is still in scope.
 - Required archive formats: ZIP, RAR, tar, 7z, and gzip.
+- Archives containing links or special files open, with those entries listed but blocked (decided 2026-12-26, replacing outright rejection). Unsafe paths are never listed or extracted.
+- Archives are read with Rust libraries only; libarchive was removed (decided 2026-12-26).
 - Filename search only; no content search.
 - FTP, SFTP, and SSH remote browsing are implemented through the shared MC-inspired VFS. SSH uses a Python 3 helper and does not require SFTP. See the remote implementation progress entry below and VFS.md for guarantees and limitations.
 - Archive browsing retains metadata in memory and streams requested content; implement password prompts, retries, cancellation, and session-only credentials.
@@ -46,7 +48,7 @@ Use upstream behavior, documentation, and relevant source as references for keyb
 - Gzip is a compressed stream rather than a directory container: support decompression of `.gz` and browsing/extracting compressed tar archives such as `.tar.gz`.
 - Filename search is recursive from the active directory, cancellable, with results that can navigate to the containing directory and select the match. Do not follow directory symlinks recursively by default. Search within the current archive VFS uses the same traversal; searching unopened archive contents is deferred.
 - F4 launches an external editor selected from `VISUAL`, then `EDITOR`, then a platform fallback determined during implementation. This conventional environment integration is not an application customization system. Report a missing editor clearly.
-- File viewing suspends the TUI, invokes `cat` directly with the selected path, and leaves its output visible until the user returns to the TUI. Handle terminal restoration on errors and cancellation. No pager or internal viewer.
+- File viewing uses the built-in viewer for F3 and Enter; only the external editor suspends the TUI. (Originally external `cat`, replaced 2026-12-26.)
 - Remote destinations, plugin systems, archive writing, content search, embedded terminals, and a built-in editor are outside the first release.
 
 ## Architecture
@@ -55,19 +57,21 @@ Use upstream behavior, documentation, and relevant source as references for keyb
 
 Keep the existing `mc/` Rust package and binary. Start with one package with a testable library and thin binary entry point; split crates only when a concrete need emerges.
 
-Proposed modules:
+Modules (dependencies point from `app`/`ui` down to `util`; `vfs` never imports `app`):
 
 | Module | Responsibility |
 | --- | --- |
-| `app` | Application state, action dispatch, focus, dialogs, and event reduction |
-| `ui` | Ratatui rendering, layout, theme, dialogs, function-key bar, and mouse hit regions |
-| `input` | Terminal events to semantic actions; fixed MC-compatible bindings |
-| `panel` | Directory location, listing, sorting, selection, cursor, and refresh reconciliation |
-| `vfs` / `vfs::local` | Backend trait, session-aware paths, metadata, read/write handles, cancellation/authentication, local platform operations |
+| `app` | Application state and focus, actions, keyboard and mouse input, dialogs, search; queues terminal effects |
+| `ui` | Ratatui rendering, layout, theme; records the clickable regions of each frame |
+| `menu` | Menu contents and the `Action` each item triggers |
+| `panel` | Directory location, listing, sorting, selection, cursor, and off-screen refresh |
+| `viewer` | Built-in file viewer: text, Markdown, images, PDF |
 | `jobs` | Background operation planning, execution, progress, conflicts, and cancellation |
-| `archives` | Format detection, listings, extraction, and backend capability reporting |
-| `search` | Recursive filename search and streamed results |
-| `external` | Direct viewer/editor process launching and terminal lifecycle |
+| `task` | One-shot workers and conversion of worker panics into errors |
+| `vfs` | Backend trait, session-aware paths, metadata, read/write handles, cancellation/authentication |
+| `vfs::local`, `vfs::remote`, `vfs::archive` | Providers; archives have one driver per format |
+| `terminal`, `external` | Terminal lifecycle and panic hook; external editor launching |
+| `util` | Helpers without dependencies on other modules |
 
 Select exact dependency versions during implementation from current official documentation. Ratatui is fixed by the requirements. Choose a cross-platform terminal event backend, trash implementation, and archive backends after checking platform support. Avoid introducing an async runtime unless the chosen implementation needs one; bounded worker threads and channels are the initial design.
 
@@ -104,10 +108,10 @@ Select exact dependency versions during implementation from current official doc
 ### Archive access
 
 - Use `vfs::FileSystem` and `VfsPath` for both local and archive operations. This supersedes the initial narrow archive-only design, as explicitly requested by the user. See `VFS.md` for upstream source references and the backend contract.
-- M1 must establish workable ZIP, RAR, tar, 7z, and gzip backends on all four targets. Prefer maintained libraries when suitable; external helpers are acceptable only with documented availability and actionable missing-helper errors. Only `cat` is currently assumed installed by the user.
+- M1 must establish workable ZIP, RAR, tar, 7z, and gzip backends on all four targets. Prefer maintained libraries when suitable; external helpers are acceptable only with documented availability and actionable missing-helper errors.
 - Enter opens an archive as a browsable location; copying entries to a local panel extracts them through the job engine. Moving/deleting archive entries is unavailable in the initial read-only model.
 - Validate extracted paths, links, and destination traversal to prevent writing outside the chosen destination. Handle malicious absolute paths, `..`, and symlink escapes.
-- Stream archive members to external `cat` stdin or a staged destination handle. Do not extract a browsing tree. Built-in viewing may use private plaintext temporary snapshots and indexes. Archive editing remains unavailable.
+- Stream archive members to the built-in viewer or a staged destination handle. Do not extract a browsing tree. Built-in viewing may use private plaintext temporary snapshots and indexes. Archive editing remains unavailable.
 - ZIP AES/ZipCrypto, 7z AES, and RAR password handling use masked prompts and session credentials. Multipart archives remain unsupported; decoder errors and capability limits are explicit.
 
 ### External processes and terminal ownership
@@ -115,7 +119,7 @@ Select exact dependency versions during implementation from current official doc
 - Use process APIs directly, with arguments separate from program names; never interpolate paths into shell commands.
 - Suspend raw mode, mouse capture, and the alternate screen before external programs; restore them reliably afterward, including spawn failures and interrupts.
 - Maintain background-job event delivery while an external process runs without writing TUI output onto that process's terminal.
-- Treat filenames beginning with options safely when invoking `cat` and support spaces and non-ASCII paths.
+- Treat filenames beginning with options safely when invoking the external editor and support spaces and non-ASCII paths.
 
 ## Milestones and acceptance criteria
 
@@ -405,3 +409,12 @@ Deferred backlog: FTPS, remote editing/bookmarks, complete/system SSH config and
 - Validation passed: 82 Rust tests (three separately gated tests ignored), strict Clippy, formatting, release build, local/archive/image PTYs on both debug and release binaries, the large-directory PTY, FTP/SFTP/SSH protocol and terminal suites, four CI-version tests and two shared-harness tests.
 - A 16 MiB repetitive Markdown experiment reached its final row through the plain-text fallback; Linux reported 25,312 KiB peak RSS for the debug process. This is an observed workload measurement, not a promised memory cap. The fallback notice is placed before controls so it remains visible on narrower screens.
 - Unavailable here: native Linux ARM64, macOS ARM64, Windows x64 CI runners; OpenSSH server executable; live Ghostty/native graphics visual inspection. PTY tests exercise native Kitty output deterministically but are not a live-terminal visual check.
+
+### 2026-12-26: full code review, fixes, and restructuring
+
+- Reviewed the whole codebase. The architecture stays; [REVIEW.md](REVIEW.md) lists every finding with its outcome, and the roadmap.
+- Fixed worker panics that froze the UI, conflict prompts that took unrelated keystrokes, moves that deleted files added during the copy, refresh glitches, renames on limited filesystems, and several SSH/FTP errors.
+- Replaced libarchive with the `tar` crate, split archives into one driver per format, listed unsupported entries as blocked, and extracted many members in one pass.
+- Reused one idle connection per FTP/SSH session, and used server-side rename for moves within a server.
+- Split `app.rs`, added one focus order and recorded click regions, and made Enter use the built-in viewer.
+- Next action: run CI on all four platforms, then pick up the roadmap. Replacing the viewer with BiteFoundry/preview is a separate ticket.

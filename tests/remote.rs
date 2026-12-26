@@ -58,11 +58,11 @@ fn remote_job_lock_preflight_never_contacts_the_server() {
     use std::path::PathBuf;
     struct NoIo;
     impl FileSystem for NoIo {
-        fn id(&self) -> String {
-            "ssh://test@host:22".into()
+        fn id(&self) -> &str {
+            "ssh://test@host:22"
         }
         fn label(&self, _: &Path) -> String {
-            self.id()
+            self.id().into()
         }
         fn is_remote(&self) -> bool {
             true
@@ -346,12 +346,28 @@ fn remote_server_contracts() {
             root.clone(),
             ctx.clone(),
         ));
+        #[cfg(unix)]
+        let inode = |name: &str| {
+            use std::os::unix::fs::MetadataExt;
+            let root = std::env::var_os("MC_TEST_ROOT").unwrap();
+            std::fs::metadata(Path::new(&root).join(name))
+                .unwrap()
+                .ino()
+        };
+        #[cfg(unix)]
+        let before = inode("upload/nested.txt");
         finish(&mc::jobs::start(
             mc::jobs::Operation::Move,
             vec![root.join("upload")],
             root.join("renamed"),
             ctx.clone(),
         ));
+        #[cfg(unix)]
+        assert_eq!(
+            inode("renamed/nested.txt"),
+            before,
+            "{key} moves by copying"
+        );
         assert!(root.join("upload").metadata(false, &ctx).is_err());
         assert_eq!(
             root.join("renamed/nested.txt")
@@ -415,6 +431,7 @@ fn remote_server_contracts() {
     let mfa = std::env::var("MC_TEST_MFA").unwrap();
     remote::connect(&mfa, &ctx).unwrap();
     remote::connect(&mfa.replace("mfa@", "mfa-key@"), &ctx).unwrap();
+    remote::connect(&std::env::var("MC_TEST_TWO_KEYS").unwrap(), &ctx).unwrap();
     let changed = std::env::var("MC_TEST_CHANGED_SSH").unwrap();
     let error = remote::connect(&changed, &ctx).unwrap_err().to_string();
     assert!(error.contains("host key changed"), "{error}");

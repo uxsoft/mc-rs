@@ -1,6 +1,14 @@
-use crate::vfs::{Context as VfsContext, Kind, VfsPath, copy_stream};
+use crate::{
+    task,
+    util::lock,
+    vfs::{Context as VfsContext, Kind, Metadata, VfsPath, copy_stream},
+};
 use anyhow::{Context, Result, bail};
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
+    io::Read,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -40,13 +48,38 @@ pub struct Progress {
     pub bytes: u64,
     pub current_bytes: u64,
     pub current_total: Option<u64>,
-    pub completed_sources: usize,
+    /// Positions in `Job::sources`. Archives deliver content in their own order, so these
+    /// need not be the first ones.
+    pub completed: BTreeSet<usize>,
     pub files: u64,
+    /// Links and special files that the source can list but not provide.
+    pub unsupported: u64,
+    /// Items a move left behind because they appeared or changed after they were copied.
+    pub kept: u64,
     pub current: String,
     pub done: bool,
     pub cancelled: bool,
     pub error: Option<String>,
     pub conflict: Option<Conflict>,
+}
+impl Progress {
+    /// What a successful job did not do, if anything.
+    pub fn notes(&self) -> Option<String> {
+        let mut notes = vec![];
+        if self.unsupported > 0 {
+            notes.push(format!(
+                "{} link(s) or special file(s) skipped",
+                self.unsupported
+            ));
+        }
+        if self.kept > 0 {
+            notes.push(format!(
+                "{} new or changed item(s) kept at the source",
+                self.kept
+            ));
+        }
+        (!notes.is_empty()).then(|| notes.join(" · "))
+    }
 }
 pub struct Job {
     pub operation: Operation,
@@ -57,13 +90,90 @@ pub struct Job {
     pub title: String,
     pub progress: Arc<Mutex<Progress>>,
     pub cancel: Arc<AtomicBool>,
+    /// The UI has shown the outcome.
+    pub reported: bool,
+}
+impl Job {
+    /// Sources a retry still has to process.
+    pub fn remaining(&self) -> Vec<VfsPath> {
+        let completed = &lock(&self.progress).completed;
+        let sources = self.sources.iter().enumerate();
+        sources
+            .filter(|(i, _)| !completed.contains(i))
+            .map(|(_, source)| source.clone())
+            .collect()
+    }
+    /// Let go of sessions and archive passwords once nothing can be retried.
+    pub fn release(&mut self) {
+        self.sources.clear();
+        self.resources.clear();
+        self.destination = PathBuf::new().into();
+    }
+}
+/// A file whose content will arrive in one pass with others from the same provider.
+struct Batched {
+    to: VfsPath,
+    metadata: Metadata,
+    overwrite: bool,
+    /// Another file of the batch may be written to the same place first.
+    recheck: bool,
+    source: usize,
+}
+/// What a source from a batch provider still needs before it counts as complete.
+#[derive(Default)]
+struct Waiting {
+    files: usize,
+    /// Directories whose times must be set after the batch wrote into them.
+    directories: Vec<(VfsPath, Metadata)>,
+}
+/// What is known about a destination before looking at it.
+#[derive(Clone, Copy)]
+struct Place {
+    /// This job just created the parent directory.
+    new_parent: bool,
+    /// Another source may end up here too, if the destination treats their names as equal.
+    shared: bool,
+}
+impl Place {
+    /// Nothing can be there, so asking the server would only cost time.
+    fn vacant(self, to: &VfsPath) -> bool {
+        self.new_parent && !self.shared && to.fs.is_remote()
+    }
+}
+/// For each name, whether some filesystem could take it and another one for the same: they
+/// may ignore letter case, trailing dots and spaces, or how accented letters are encoded.
+fn colliding<'a>(names: impl Iterator<Item = Option<&'a OsStr>>) -> Vec<bool> {
+    let names: Vec<_> = names
+        .map(|name| {
+            let name = name.unwrap_or_default().to_string_lossy();
+            let name = name.trim_end_matches(['.', ' ']);
+            name.to_uppercase().to_lowercase()
+        })
+        .collect();
+    let combining =
+        |c| matches!(c, '\u{300}'..='\u{36f}' | '\u{1100}'..='\u{11ff}' | '\u{3099}' | '\u{309a}');
+    let decomposed = names.iter().any(|name| name.contains(combining));
+    let mut count = HashMap::new();
+    for name in &names {
+        *count.entry(name).or_insert(0) += 1;
+    }
+    names
+        .iter()
+        .map(|name| count[name] > 1 || (decomposed && !name.is_ascii()))
+        .collect()
 }
 struct Worker {
     progress: Arc<Mutex<Progress>>,
     ctx: VfsContext,
     policy: Option<Decision>,
+    /// Everything copied so far, kept only for moves.
+    copied: Option<HashMap<PathBuf, Metadata>>,
+    batch: HashMap<PathBuf, Batched>,
+    /// The source being walked, and batch sources with content still to come.
+    source: usize,
+    waiting: BTreeMap<usize, Waiting>,
 }
-fn lookup(path: &VfsPath, ctx: &VfsContext) -> Result<Option<crate::vfs::Metadata>> {
+fn lookup(path: &VfsPath, ctx: &VfsContext) -> Result<Option<Metadata>> {
     match path.metadata(false, ctx) {
         Ok(meta) => Ok(Some(meta)),
         Err(e)
@@ -85,14 +195,18 @@ impl Worker {
     }
     fn overwrite(&mut self, path: &VfsPath) -> Result<TransferDecision> {
         self.check()?;
-        if lookup(path, &self.ctx)?.is_none() {
-            return Ok(TransferDecision::Create);
+        match lookup(path, &self.ctx)? {
+            None => return Ok(TransferDecision::Create),
+            Some(m) if m.kind == Kind::Directory => {
+                bail!("Cannot overwrite a directory with a file: {path}")
+            }
+            Some(_) => {}
         }
         let decision = if let Some(d) = self.policy {
             d
         } else {
             let (tx, rx) = mpsc::channel();
-            self.progress.lock().unwrap().conflict = Some(Conflict {
+            lock(&self.progress).conflict = Some(Conflict {
                 path: path.to_owned(),
                 reply: tx,
             });
@@ -123,76 +237,240 @@ impl Worker {
             }
         }
     }
-    fn copy(&mut self, from: &VfsPath, to: &VfsPath) -> Result<bool> {
+    /// Copy one item. Returns false if anything was skipped by choice.
+    fn copy(
+        &mut self,
+        from: &VfsPath,
+        meta: &Metadata,
+        to: &VfsPath,
+        place: Place,
+    ) -> Result<bool> {
         self.check()?;
-        self.progress.lock().unwrap().current = from.display().to_string();
-        let meta = from.metadata(false, &self.ctx)?;
-        if meta.kind == Kind::Directory {
-            if let Some(dest) = lookup(to, &self.ctx)? {
-                if dest.kind != Kind::Directory {
-                    bail!("Destination is not a plain directory: {to}");
-                }
-            } else {
-                to.fs.mkdir(&to.path, &self.ctx)?;
+        lock(&self.progress).current = from.display();
+        match meta.kind {
+            Kind::Directory => return self.copy_directory(from, meta, to, place),
+            Kind::Unsupported => {
+                lock(&self.progress).unsupported += 1;
+                return Ok(true);
             }
-            let mut complete = true;
-            for (child, _) in from.read_dir(&self.ctx)? {
-                complete &= self.copy(&child, &to.join(child.file_name().unwrap()))?;
-            }
-            to.fs.set_metadata(&to.path, &meta, &self.ctx)?;
-            return Ok(complete);
+            Kind::Special => bail!("Unsupported special file: {from}"),
+            Kind::File | Kind::Symlink => {}
         }
-        if !matches!(meta.kind, Kind::File | Kind::Symlink) {
-            bail!("Unsupported special file: {from}");
-        }
-        let overwrite = match self.overwrite(to)? {
+        let decision = if place.vacant(to) {
+            TransferDecision::Create
+        } else {
+            self.overwrite(to)?
+        };
+        let overwrite = match decision {
             TransferDecision::Create => false,
             TransferDecision::Overwrite => true,
             TransferDecision::Skip => return Ok(false),
         };
-        if overwrite && to.metadata(false, &self.ctx)?.kind == Kind::Directory {
-            bail!("Cannot overwrite a directory with a file");
-        }
         if meta.kind == Kind::Symlink {
             let target = from.fs.read_link(&from.path, &self.ctx)?;
             self.check()?;
             to.fs
                 .symlink(&target, &to.path, from.is_dir(), overwrite, &self.ctx)?;
-        } else {
+        } else if from.fs.capabilities().batch {
+            let item = Batched {
+                to: to.clone(),
+                metadata: meta.clone(),
+                overwrite,
+                recheck: place.shared || !to.fs.is_remote(),
+                source: self.source,
+            };
+            self.waiting.entry(self.source).or_default().files += 1;
+            if let Some(old) = self.batch.insert(from.path.clone(), item)
+                && let Some(waiting) = self.waiting.get_mut(&old.source)
             {
-                let mut p = self.progress.lock().unwrap();
-                p.current_bytes = 0;
-                p.current_total = Some(meta.size);
+                waiting.files -= 1; // Overlapping sources: the later one delivers it.
             }
-            let mut input = from.fs.open_read(&from.path, &self.ctx)?;
-            let mut output = to.fs.create(&to.path, overwrite, &self.ctx)?;
-            let staging = output.staging_location();
-            let result = (|| {
-                let mut copied = 0;
-                copy_stream(&mut input, &mut output, &self.ctx, |n| {
-                    copied += n;
-                    let mut p = self.progress.lock().unwrap();
-                    p.bytes += n;
-                    p.current_bytes += n;
-                })?;
-                if from.fs.is_remote() || to.fs.is_remote() {
-                    anyhow::ensure!(
-                        copied == meta.size,
-                        "Source size changed during transfer: expected {} bytes, received {copied}. Destination was not published",
-                        meta.size
-                    );
-                }
-                self.check()?;
-                output.commit(&meta)
-            })();
-            if let Some(staging) = staging {
-                result.with_context(|| format!("Transfer failed; staging cleanup was attempted. If the connection failed, inspect {staging} for leftovers"))?;
-            } else {
-                result?;
-            }
+            return Ok(true);
+        } else {
+            // The listing may be old by now, for example for a log that is still growing.
+            let (mut input, meta) = from.fs.open_listed(&from.path, meta, &self.ctx)?;
+            self.transfer(&mut input, from, &meta, to, overwrite)?;
+            self.finished(from, &meta);
+            return Ok(true);
         }
-        self.progress.lock().unwrap().files += 1;
+        self.finished(from, meta);
         Ok(true)
+    }
+    fn copy_directory(
+        &mut self,
+        from: &VfsPath,
+        meta: &Metadata,
+        to: &VfsPath,
+        place: Place,
+    ) -> Result<bool> {
+        let existing = if place.vacant(to) {
+            None
+        } else {
+            lookup(to, &self.ctx)?
+        };
+        let created = existing.is_none();
+        if let Some(existing) = existing {
+            if existing.kind != Kind::Directory {
+                bail!("Destination is not a plain directory: {to}");
+            }
+        } else {
+            to.fs.mkdir(&to.path, &self.ctx)?;
+        }
+        let mut complete = true;
+        let children = from.read_dir(&self.ctx)?;
+        let shared = colliding(children.iter().map(|(child, _)| child.file_name()));
+        for ((child, meta), shared) in children.into_iter().zip(shared) {
+            let target = to.join(child.file_name().context("Unnamed directory entry")?);
+            let place = Place {
+                new_parent: created,
+                shared: shared || place.shared,
+            };
+            complete &= self.copy(&child, &meta, &target, place)?;
+        }
+        if from.fs.capabilities().batch {
+            let waiting = self.waiting.entry(self.source).or_default();
+            waiting.directories.push((to.clone(), meta.clone()));
+        } else {
+            to.fs.set_metadata(&to.path, meta, &self.ctx)?;
+        }
+        if let Some(copied) = &mut self.copied {
+            copied.insert(from.path.clone(), meta.clone());
+        }
+        Ok(complete)
+    }
+    fn finished(&mut self, from: &VfsPath, meta: &Metadata) {
+        lock(&self.progress).files += 1;
+        if let Some(copied) = &mut self.copied {
+            copied.insert(from.path.clone(), meta.clone());
+        }
+    }
+    fn transfer(
+        &self,
+        input: &mut dyn Read,
+        from: &VfsPath,
+        meta: &Metadata,
+        to: &VfsPath,
+        overwrite: bool,
+    ) -> Result<()> {
+        {
+            let mut p = lock(&self.progress);
+            p.current_bytes = 0;
+            p.current_total = Some(meta.size);
+        }
+        let mut output = to.fs.create(&to.path, overwrite, &self.ctx)?;
+        let staging = output.staging_location();
+        let result = (|| {
+            let mut copied = 0;
+            copy_stream(input, &mut output, &self.ctx, |n| {
+                copied += n;
+                let mut p = lock(&self.progress);
+                p.bytes += n;
+                p.current_bytes += n;
+            })?;
+            if from.fs.is_remote() || to.fs.is_remote() {
+                anyhow::ensure!(
+                    copied == meta.size,
+                    "Source size changed during transfer: expected {} bytes, received {copied}. Destination was not published",
+                    meta.size
+                );
+            }
+            self.check()?;
+            output.commit(meta)
+        })();
+        match staging {
+            Some(staging) => result.with_context(|| format!("Transfer failed; staging cleanup was attempted. If the connection failed, inspect {staging} for leftovers")),
+            None => result,
+        }
+    }
+    /// Complete a batch source once all its files are done, so that a retry leaves it out.
+    fn settle(&mut self, source: usize) -> Result<()> {
+        if self.waiting.get(&source).is_some_and(|w| w.files > 0) {
+            return Ok(());
+        }
+        let waiting = self.waiting.remove(&source).unwrap_or_default();
+        for (path, meta) in waiting.directories {
+            path.fs.set_metadata(&path.path, &meta, &self.ctx)?;
+        }
+        lock(&self.progress).completed.insert(source);
+        Ok(())
+    }
+    fn batched_done(&mut self, source: usize) -> Result<()> {
+        if let Some(waiting) = self.waiting.get_mut(&source) {
+            waiting.files -= 1;
+        }
+        self.settle(source)
+    }
+    /// Write the files collected by `copy`, in the order the provider delivers them.
+    fn copy_batch(&mut self, source: &VfsPath) -> Result<()> {
+        if !self.batch.is_empty() {
+            let paths = self.batch.keys().cloned().collect();
+            let mut input = source.fs.open_many(paths, &self.ctx)?;
+            let mut skipped = HashSet::new();
+            while let Some(path) = input.next_file()? {
+                let Some(mut item) = self.batch.remove(&path) else {
+                    if skipped.contains(&path) {
+                        continue; // Delivered again, for example after a rejected password.
+                    }
+                    bail!("Unexpected file from {source}");
+                };
+                let from = VfsPath::new(source.fs.clone(), path.clone());
+                lock(&self.progress).current = from.display();
+                if !item.overwrite && item.recheck {
+                    match self.overwrite(&item.to)? {
+                        TransferDecision::Create => {}
+                        TransferDecision::Overwrite => item.overwrite = true,
+                        TransferDecision::Skip => {
+                            skipped.insert(path);
+                            self.batched_done(item.source)?;
+                            continue;
+                        }
+                    }
+                }
+                let result =
+                    self.transfer(&mut input, &from, &item.metadata, &item.to, item.overwrite);
+                if result.is_err() && input.restarting() {
+                    let mut p = lock(&self.progress);
+                    p.bytes -= p.current_bytes;
+                    self.batch.insert(path, item);
+                    continue;
+                }
+                result?;
+                self.finished(&from, &item.metadata);
+                self.batched_done(item.source)?;
+            }
+            anyhow::ensure!(
+                self.batch.is_empty(),
+                "{source} ended before all files were read"
+            );
+        }
+        // Only sources whose files were all delivered as part of another one are left.
+        while let Some(source) = self.waiting.keys().next().copied() {
+            self.waiting.entry(source).or_default().files = 0;
+            self.settle(source)?;
+        }
+        Ok(())
+    }
+    /// Finish a move by deleting exactly what was copied. Anything that appeared or changed
+    /// since stays, together with the directories that contain it.
+    fn remove_copied(&self, path: &VfsPath, now: &Metadata) -> Result<bool> {
+        self.check()?;
+        let copied = self.copied.as_ref().and_then(|c| c.get(&path.path));
+        let mut unchanged = copied.is_some_and(|c| {
+            c.kind == now.kind
+                && (now.kind == Kind::Directory || (c.size, c.modified) == (now.size, now.modified))
+        });
+        if now.kind == Kind::Directory && unchanged {
+            for (child, now) in path.read_dir(&self.ctx)? {
+                unchanged &= self.remove_copied(&child, &now)?;
+            }
+        } else if !unchanged {
+            lock(&self.progress).kept += 1;
+        }
+        if unchanged {
+            path.fs
+                .remove(&path.path, now.kind == Kind::Directory, &self.ctx)?;
+        }
+        Ok(unchanged)
     }
 }
 pub fn validate_destination(from: &VfsPath, to: &VfsPath) -> Result<()> {
@@ -228,10 +506,9 @@ pub fn start(op: Operation, sources: Vec<VfsPath>, destination: VfsPath, ctx: Vf
     start_inner(op, sources, destination, ctx, false)
 }
 pub fn retry(job: &Job, ctx: VfsContext) -> Job {
-    let completed = job.progress.lock().unwrap().completed_sources;
     start_inner(
         job.operation,
-        job.sources.iter().skip(completed).cloned().collect(),
+        job.remaining(),
         job.destination.clone(),
         ctx,
         true,
@@ -256,14 +533,19 @@ pub(crate) fn start_inner(
         title: format!("{op:?}"),
         progress: progress.clone(),
         cancel: cancel.clone(),
+        reported: false,
     };
     std::thread::spawn(move || {
         let mut worker = Worker {
             progress: progress.clone(),
             ctx,
             policy: None,
+            copied: (op == Operation::Move).then(HashMap::new),
+            batch: HashMap::new(),
+            source: 0,
+            waiting: BTreeMap::new(),
         };
-        let result: Result<()> = (|| {
+        let result: Result<()> = task::guard(|| {
             let reconnect_path = |p: &VfsPath| -> Result<VfsPath> {
                 if reconnect && let Some(fs) = p.fs.reconnect(&worker.ctx)? {
                     return Ok(VfsPath::new(fs, p.path.clone()));
@@ -286,12 +568,14 @@ pub(crate) fn start_inner(
                 destination.fs.mkdir(&destination.path, &worker.ctx)?;
                 return Ok(());
             }
-            for source in &sources {
+            let shared = colliding(sources.iter().map(|s| s.file_name()));
+            for (index, source) in sources.iter().enumerate() {
+                worker.source = index;
                 if op != Operation::Copy && !source.fs.capabilities().write {
                     bail!("Read-only source");
                 }
                 worker.check()?;
-                progress.lock().unwrap().current = source.display().to_string();
+                lock(&progress).current = source.display().to_string();
                 match op {
                     Operation::Rename => {
                         anyhow::ensure!(sources.len() == 1, "Rename requires one item");
@@ -302,7 +586,8 @@ pub(crate) fn start_inner(
                         );
                         anyhow::ensure!(source.path != destination.path, "Name is unchanged");
                         anyhow::ensure!(
-                            lookup(&destination, &worker.ctx)?.is_none(),
+                            lookup(&destination, &worker.ctx)?.is_none()
+                                || source.fs.is_case_alias(&source.path, &destination.path),
                             "An item named {} already exists",
                             destination
                         );
@@ -310,11 +595,11 @@ pub(crate) fn start_inner(
                         source
                             .fs
                             .rename_in_place(&source.path, &destination.path, &worker.ctx)?;
-                        progress.lock().unwrap().files += 1;
+                        lock(&progress).files += 1;
                     }
                     Operation::Trash => {
                         source.fs.trash(&source.path, &worker.ctx)?;
-                        progress.lock().unwrap().files += 1;
+                        lock(&progress).files += 1;
                     }
                     Operation::Delete => {
                         remove(source, &worker)?;
@@ -332,32 +617,49 @@ pub(crate) fn start_inner(
                         };
                         validate_destination(source, &target)?;
                         if op == Operation::Move
-                            && lookup(&target, &worker.ctx)?.is_none()
                             && source.fs.id() == target.fs.id()
-                            && source
-                                .fs
-                                .rename(&source.path, &target.path, &worker.ctx)
-                                .is_ok()
+                            && lookup(&target, &worker.ctx)?.is_none()
                         {
-                            {
-                                let mut p = progress.lock().unwrap();
-                                p.files += 1;
-                                p.completed_sources += 1;
+                            match source.fs.rename(&source.path, &target.path, &worker.ctx) {
+                                Ok(()) => {
+                                    let mut p = lock(&progress);
+                                    p.files += 1;
+                                    p.completed.insert(index);
+                                    continue;
+                                }
+                                // A lost reply is not a refusal: do not copy what has moved.
+                                Err(e) if lookup(source, &worker.ctx)?.is_none() => return Err(e),
+                                Err(_) => {}
                             }
-                            continue;
                         }
                         // Cross-device moves and merges copy first; incomplete copies never delete source data.
-                        if worker.copy(source, &target)? && op == Operation::Move {
-                            remove(source, &worker)?;
+                        let meta = source.metadata(false, &worker.ctx)?;
+                        let place = Place {
+                            new_parent: false,
+                            shared: shared[index],
+                        };
+                        let complete = worker.copy(source, &meta, &target, place)?;
+                        if source.fs.capabilities().batch {
+                            worker.settle(index)?; // Usually only after the common pass below.
+                            continue;
+                        }
+                        if complete && op == Operation::Move {
+                            worker.remove_copied(source, &source.metadata(false, &worker.ctx)?)?;
                         }
                     }
                     Operation::Mkdir => unreachable!(),
                 }
-                progress.lock().unwrap().completed_sources += 1;
+                lock(&progress).completed.insert(index);
+            }
+            if op == Operation::Copy
+                && let Some(source) = sources.first()
+                && source.fs.capabilities().batch
+            {
+                worker.copy_batch(source)?;
             }
             Ok(())
-        })();
-        let mut p = progress.lock().unwrap();
+        });
+        let mut p = lock(&progress);
         p.done = true;
         p.cancelled = result.is_err() && cancel.load(Ordering::Relaxed);
         p.conflict = None;
@@ -374,7 +676,7 @@ fn remove(path: &VfsPath, worker: &Worker) -> Result<()> {
         }
     }
     path.fs.remove(&path.path, directory, &worker.ctx)?;
-    worker.progress.lock().unwrap().files += 1;
+    lock(&worker.progress).files += 1;
     Ok(())
 }
 /// Session-aware path locks also retain and lock archive backing resources.
@@ -423,6 +725,10 @@ mod decision_tests {
             progress: Arc::new(Mutex::new(Progress::default())),
             ctx: VfsContext::default(),
             policy: Some(Decision::Skip),
+            copied: None,
+            batch: HashMap::new(),
+            source: 0,
+            waiting: BTreeMap::new(),
         };
         assert_eq!(worker.overwrite(&path).unwrap(), TransferDecision::Create);
         std::fs::write(&path.path, "original").unwrap();
@@ -438,5 +744,13 @@ mod decision_tests {
         worker.policy = Some(Decision::Cancel);
         assert!(worker.overwrite(&path).is_err());
         assert!(worker.ctx.cancel.load(Ordering::Relaxed));
+    }
+    #[test]
+    fn names_that_some_filesystems_treat_as_equal_are_recognized() {
+        let check = |names: &[&str]| colliding(names.iter().map(|n| Some(OsStr::new(*n))));
+        assert_eq!(check(&["Foo", "foo", "bar"]), [true, true, false]);
+        assert_eq!(check(&["a", "a. ", "b"]), [true, true, false]);
+        assert_eq!(check(&["Č", "č", "ž", "z"]), [true, true, false, false]);
+        assert_eq!(check(&["\u{e9}", "e\u{301}", "e"]), [true, true, false]);
     }
 }

@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix="mc-jobs-") as tmp:
     def wait_for(predicate):
         session.wait_for(predicate, timeout=30)
     try:
-        wait_for(lambda:b"Remote authentication" in output)
+        session.prompt(b"Remote authentication")
         send(b"test-password\r");wait_for(lambda:b"hello.txt" in output)
         send(b"\x1b[H");send(b"\x1b[B");send(b"\x1b[15~");send(b"\r")
         wait_for(lambda:bool(list(remote.glob(".mc-upload-*"))))
@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="mc-jobs-") as tmp:
         marker.unlink()
         send(b"r")
         output.clear();send(b"\x0c")
-        wait_for(lambda:b"Remote authentication" in output)
+        session.prompt(b"Remote authentication")
         send(b"test-password\r")
         wait_for(lambda:target.exists())
         assert target.read_bytes()==(source/"a-slow.bin").read_bytes()

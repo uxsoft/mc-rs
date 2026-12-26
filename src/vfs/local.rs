@@ -36,6 +36,8 @@ impl WriteHandle for Staged {
     fn commit(self: Box<Self>, m: &Metadata) -> Result<()> {
         if let Some(p) = mode_permissions(permission_mode(m)).or_else(|| m.permissions.clone()) {
             self.file.as_file().set_permissions(p)?;
+        } else if let Some(p) = default_permissions(self.file.path()) {
+            self.file.as_file().set_permissions(p)?;
         }
         self.file.as_file().set_modified(m.modified)?;
         self.file.as_file().sync_all()?;
@@ -48,8 +50,8 @@ impl WriteHandle for Staged {
     }
 }
 impl FileSystem for Local {
-    fn id(&self) -> String {
-        "file".into()
+    fn id(&self) -> &str {
+        "file"
     }
     fn label(&self, p: &Path) -> String {
         p.display().to_string()
@@ -60,6 +62,7 @@ impl FileSystem for Local {
             trash: true,
             symlink: true,
             seek: true,
+            ..Default::default()
         }
     }
     fn metadata(&self, p: &Path, follow: bool, _: &Context) -> Result<Metadata> {
@@ -129,6 +132,25 @@ impl FileSystem for Local {
     }
     fn rename(&self, a: &Path, b: &Path, _: &Context) -> Result<()> {
         rename_noreplace(a, b)
+    }
+    fn rename_in_place(&self, a: &Path, b: &Path, ctx: &Context) -> Result<()> {
+        if self.is_case_alias(a, b) {
+            return Ok(fs::rename(a, b)?);
+        }
+        self.rename(a, b, ctx)
+    }
+    fn is_case_alias(&self, a: &Path, b: &Path) -> bool {
+        let (Some(from), Some(to), Some(parent)) = (a.file_name(), b.file_name(), b.parent())
+        else {
+            return false;
+        };
+        // Two hard links may differ only in case too; then the new name really exists.
+        from != to
+            && a.parent() == Some(parent)
+            && from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase()
+            && self.same_file(a, b)
+            && fs::read_dir(parent)
+                .is_ok_and(|entries| entries.flatten().all(|e| e.file_name() != to))
     }
     fn read_link(&self, p: &Path, _: &Context) -> Result<PathBuf> {
         Ok(fs::read_link(p)?)
@@ -231,15 +253,48 @@ impl FileSystem for Local {
         Some(p.to_owned())
     }
 }
+/// What a new file gets next to `sibling`, usually from the user's umask. Staging files are private, and providers such
+/// as FTP report no mode to replace that with.
+fn default_permissions(sibling: &Path) -> Option<fs::Permissions> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Changing the umask to read it would race with other threads. The answer also
+        // depends on the filesystem and the directory's default ACL, so it is not kept.
+        let probe = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(sibling.parent()?)
+            .ok()?;
+        let mode = probe.as_file().metadata().ok()?.permissions().mode();
+        Some(fs::Permissions::from_mode(mode & 0o777))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sibling;
+        None
+    }
+}
 fn rename_noreplace(a: &Path, b: &Path) -> Result<()> {
     #[cfg(unix)]
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        a,
-        rustix::fs::CWD,
-        b,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?;
+    {
+        use rustix::io::Errno;
+        match rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            a,
+            rustix::fs::CWD,
+            b,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            // Some filesystems (network, FUSE, FAT) and old kernels lack this operation.
+            // NOTSUP and OPNOTSUPP are equal on Linux but not on macOS.
+            Err(e)
+                if [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&e) =>
+            {
+                rename_checked(a, b)?
+            }
+            result => result?,
+        }
+    }
     #[cfg(windows)]
     {
         use anyhow::Context as _;
@@ -268,4 +323,111 @@ fn rename_noreplace(a: &Path, b: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+/// Without an atomic no-replace rename, a new hard link still refuses an existing name.
+/// Directories, and filesystems without hard links, leave only a check followed by a rename:
+/// a file created by another program between the two would be replaced.
+#[cfg(unix)]
+fn rename_checked(a: &Path, b: &Path) -> Result<()> {
+    if !fs::symlink_metadata(a)?.is_dir() {
+        match fs::hard_link(a, b) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(a) {
+                    let _ = fs::remove_file(b);
+                    return Err(e.into());
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(_) => {}
+        }
+    }
+    match fs::symlink_metadata(b) {
+        Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(fs::rename(a, b)?),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn rename_without_kernel_support_moves_files_and_directories_but_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("file"), "data").unwrap();
+        fs::write(path("taken"), "keep").unwrap();
+        fs::create_dir(path("folder")).unwrap();
+        std::os::unix::fs::symlink("missing", path("link")).unwrap();
+        for name in ["file", "folder", "link"] {
+            assert!(rename_checked(&path(name), &path("taken")).is_err());
+            rename_checked(&path(name), &path("moved")).unwrap();
+            assert!(fs::symlink_metadata(path(name)).is_err());
+            rename_checked(&path("moved"), &path(name)).unwrap();
+        }
+        assert_eq!(fs::read_to_string(path("taken")).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(path("file")).unwrap(), "data");
+        assert!(fs::symlink_metadata(path("link")).unwrap().is_symlink());
+    }
+    #[test]
+    fn hard_links_differing_only_in_case_are_not_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("name"), dir.path().join("NAME"));
+        fs::write(&a, "data").unwrap();
+        if fs::hard_link(&a, &b).is_ok() {
+            assert!(!Local.is_case_alias(&a, &b));
+        } else {
+            assert!(Local.is_case_alias(&a, &b));
+            Local.rename_in_place(&a, &b, &Context::default()).unwrap();
+        }
+    }
+    #[test]
+    fn files_from_sources_without_a_mode_follow_the_umask() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("ordinary"), "").unwrap();
+        let path = dir.path().join("copied");
+        let ctx = Context::default();
+        let file = Local.create(&path, false, &ctx).unwrap();
+        file.commit(&Metadata {
+            kind: Kind::File,
+            ..Metadata::directory()
+        })
+        .unwrap();
+        let mode = |p: &Path| permission_mode(&Local.metadata(p, false, &ctx).unwrap());
+        assert_eq!(mode(&path), mode(&dir.path().join("ordinary")));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_modes_are_not_carried_over_between_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mode = |p: &Path| permission_mode(&Local.metadata(p, false, &ctx).unwrap());
+        // A default ACL granting everyone, or only the owner, access to new files.
+        for (name, other) in [("open", 7_u16), ("private", 0)] {
+            let folder = dir.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            let mut acl = 2_u32.to_le_bytes().to_vec();
+            for (tag, permissions) in [(0x01_u16, 7), (0x04, other), (0x20, other)] {
+                acl.extend(tag.to_le_bytes());
+                acl.extend(permissions.to_le_bytes());
+                acl.extend(u32::MAX.to_le_bytes());
+            }
+            let flags = rustix::fs::XattrFlags::empty();
+            if rustix::fs::setxattr(&folder, "system.posix_acl_default", &acl, flags).is_err() {
+                eprintln!("Not checked: this filesystem has no ACLs");
+                return;
+            }
+            let path = folder.join("copied");
+            let file = Local.create(&path, false, &ctx).unwrap();
+            file.commit(&Metadata {
+                kind: Kind::File,
+                ..Metadata::directory()
+            })
+            .unwrap();
+            let expected = if other == 7 { 0o666 } else { 0o600 };
+            assert_eq!(mode(&path), Some(expected), "{name}");
+        }
+    }
 }

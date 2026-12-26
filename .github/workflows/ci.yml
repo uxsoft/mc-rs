@@ -40,53 +40,22 @@ jobs:
         with:
           targets: ${{ matrix.target }}
           components: rustfmt, clippy
-      - name: Linux archive dependencies
+      # libssh2 needs OpenSSL here. On Windows it uses the system's own cryptography.
+      - name: Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libarchive-dev libssl-dev pkg-config
-      - name: macOS archive dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - name: macOS dependencies
         if: runner.os == 'macOS'
         run: |
-          brew install libarchive openssl@3 pkg-config
-          echo "PKG_CONFIG_PATH=$(brew --prefix libarchive)/lib/pkgconfig" >> "$GITHUB_ENV"
+          brew install openssl@3 pkg-config
           echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
-      - name: Configure Windows dependency cache
-        if: runner.os == 'Windows'
-        id: vcpkg
-        shell: pwsh
-        run: |
-          $cacheDir = Join-Path $env:RUNNER_TEMP "vcpkg-binaries"
-          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
-          "cache-dir=$cacheDir" >> $env:GITHUB_OUTPUT
-          $revision = git -C $env:VCPKG_INSTALLATION_ROOT rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { throw "Cannot identify the vcpkg revision" }
-          "revision=$revision" >> $env:GITHUB_OUTPUT
-          "image=$env:ImageVersion" >> $env:GITHUB_OUTPUT
-          "VCPKG_BINARY_SOURCES=clear;files,$cacheDir,readwrite" >> $env:GITHUB_ENV
-          "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
-          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
-      - name: Restore Windows dependency binaries
-        if: runner.os == 'Windows'
-        id: vcpkg-cache
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: ${{ steps.vcpkg.outputs.cache-dir }}
-          key: vcpkg-libarchive-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.image }}-${{ steps.vcpkg.outputs.revision }}-x64-windows-static-md
-      - name: Windows archive dependencies
-        if: runner.os == 'Windows'
-        run: vcpkg install libarchive:x64-windows-static-md
-      - name: Save Windows dependency binaries
-        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.vcpkg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: ${{ steps.vcpkg.outputs.cache-dir }}
-          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
       # Hash the checked-in manifests, not the version stamped for this run.
       - name: Restore Rust dependencies
         uses: Swatinem/rust-cache@v2.9.2
         with:
           workspaces: . -> target
           shared-key: native-${{ matrix.os }}-${{ matrix.target }}
-          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VCPKG PKG_CONFIG OPENSSL ImageVersion"
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST PKG_CONFIG OPENSSL ImageVersion"
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
       - name: Set CI version
@@ -102,7 +71,7 @@ jobs:
         env:
           MC_TEST_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/mc-rs
         run: |
-          python3 -B -m unittest discover -s tests -p test_terminal_harness.py
+          python3 -B -m unittest discover -s tests -p 'test_*.py'
           python3 tests/terminal_smoke.py
           python3 tests/archive_smoke.py
           python3 tests/viewer_smoke.py
@@ -184,15 +153,18 @@ jobs:
       - uses: actions/setup-python@v7.0.0
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install archive dependencies
-        run: sudo apt-get update && sudo apt-get install -y libarchive-dev libssl-dev pkg-config
+      # This job holds the crates.io token, so third-party actions are pinned to commits.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - name: Reuse Linux Rust dependencies
-        uses: Swatinem/rust-cache@v2.9.2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: . -> target
           shared-key: native-ubuntu-24.04-x86_64-unknown-linux-gnu
-          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VCPKG PKG_CONFIG OPENSSL ImageVersion"
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST PKG_CONFIG OPENSSL ImageVersion"
           cache-bin: false
           save-if: false
       - name: Set CI version

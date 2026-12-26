@@ -319,28 +319,182 @@ fn archive_paths_are_portably_validated() {
         assert!(archives::safe_path(name).is_err(), "{name}");
     }
     assert!(archives::safe_path("./folder/file").is_ok());
+    assert_eq!(archives::safe_path("12:30 notes").is_ok(), !cfg!(windows));
 }
 #[test]
-fn malicious_zip_and_tar_links_are_rejected() {
+fn unsafe_names_are_hidden_and_links_are_listed_but_never_copied() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("bad.zip");
     let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
-    zip.start_file("../escape", zip::write::SimpleFileOptions::default())
-        .unwrap();
-    zip.write_all(b"evil").unwrap();
+    let options = zip::write::SimpleFileOptions::default();
+    for name in ["../escape", "good"] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(b"data").unwrap();
+    }
+    zip.add_symlink("link", "/etc/passwd", options).unwrap();
     zip.finish().unwrap();
-    assert!(archives::open(path.into(), &Context::default(), |_| {}).is_err());
-    assert!(!d.path().join("escape").exists());
+    let ctx = Context::default();
+    let zip = archives::open(path.into(), &ctx, |_| {}).unwrap();
+    assert!(zip.fs.notice().unwrap().starts_with("1 archive entries"));
+
     let path = d.path().join("bad.tar");
     let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
-    let mut h = tar::Header::new_gnu();
-    h.set_entry_type(tar::EntryType::Symlink);
-    h.set_size(0);
-    h.set_mode(0o777);
-    h.set_cksum();
-    tar.append_link(&mut h, "link", "/tmp").unwrap();
+    let mut add = |name: &str, kind, link: Option<&str>, data: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        // Written directly, because the builder refuses unsafe names.
+        h.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        if let Some(link) = link {
+            h.set_link_name(link).unwrap();
+        }
+        h.set_cksum();
+        tar.append(&h, data).unwrap();
+    };
+    use tar::EntryType as T;
+    add("pax_global_header", T::XGlobalHeader, None, b"");
+    add("tree/file", T::Regular, None, b"first");
+    add("tree/link", T::Symlink, Some("/etc/passwd"), b"");
+    add("tree/link/through", T::Regular, None, b"evil");
+    add("tree/hard", T::Link, Some("tree/file"), b"");
+    add("../escape", T::Regular, None, b"evil");
+    add("/absolute", T::Regular, None, b"evil");
+    add("tree/file", T::Regular, None, b"second");
+    add("tree/pipe", T::Fifo, None, b"");
     tar.finish().unwrap();
-    assert!(archives::open(path.into(), &Context::default(), |_| {}).is_err());
+    drop(tar);
+    let tar = archives::open(path.into(), &ctx, |_| {}).unwrap();
+    assert!(tar.fs.notice().unwrap().starts_with("3 archive entries"));
+    assert_eq!(tar.read_dir(&ctx).unwrap().len(), 1);
+    let link = tar.join("tree/link");
+    assert_eq!(
+        link.metadata(false, &ctx).unwrap().kind,
+        mc::vfs::Kind::Unsupported
+    );
+    assert!(link.fs.open_read(&link.path, &ctx).is_err());
+
+    let out = d.path().join("out");
+    fs::create_dir(&out).unwrap();
+    for (sources, skipped, files) in [
+        (vec![tar.join("tree")], 3, 1),
+        (vec![zip.join("good"), zip.join("link")], 1, 1),
+    ] {
+        let job = jobs::start(Operation::Copy, sources, out.clone().into(), ctx.clone());
+        assert_eq!(wait(&job, Decision::Cancel), None);
+        let p = job.progress.lock().unwrap();
+        assert_eq!((p.unsupported, p.files), (skipped, files));
+        assert!(p.notes().unwrap().contains("skipped"));
+    }
+    assert_eq!(fs::read(out.join("tree/file")).unwrap(), b"second");
+    assert_eq!(fs::read_dir(out.join("tree")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+    assert!(!d.path().join("escape").exists());
+}
+#[test]
+fn tar_accepts_times_before_1970_and_directories_of_the_original_format() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("old.tar");
+    let mut tar = tar::Builder::new(fs::File::create(&path).unwrap());
+    let mut old = tar::Header::new_gnu();
+    old.set_path("old").unwrap();
+    old.set_size(4);
+    // GNU tar stores one day before 1970 like this.
+    let mut time = [0xff; 12];
+    time[4..].copy_from_slice(&(-86_400_i64).to_be_bytes());
+    old.as_old_mut().mtime = time;
+    old.set_cksum();
+    tar.append(&old, &b"data"[..]).unwrap();
+    for (name, data) in [("dir/", &b""[..]), ("dir/x", b"child")] {
+        let mut h = tar::Header::new_old();
+        h.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        h.set_size(data.len() as u64);
+        h.set_mode(0o755);
+        h.set_mtime(1_600_000_000);
+        h.as_old_mut().linkflag = [0];
+        h.set_cksum();
+        tar.append(&h, data).unwrap();
+    }
+    tar.finish().unwrap();
+    drop(tar);
+    let ctx = Context::default();
+    let root = archives::open(path.into(), &ctx, |_| {}).unwrap();
+    assert_eq!(root.fs.notice(), None);
+    assert_eq!(read_virtual(root.join("old")), b"data");
+    let old = root.join("old").metadata(false, &ctx).unwrap();
+    assert_eq!(old.modified, std::time::SystemTime::UNIX_EPOCH);
+    assert!(root.join("dir").is_dir());
+    assert_eq!(read_virtual(root.join("dir/x")), b"child");
+}
+#[test]
+fn a_move_keeps_source_items_that_appeared_or_changed_during_the_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let (source, dest) = (d.path().join("source"), d.path().join("dest"));
+    fs::create_dir_all(source.join("done")).unwrap();
+    fs::create_dir_all(dest.join("source")).unwrap();
+    fs::write(source.join("done/file"), "moved").unwrap();
+    for name in ["a", "b"] {
+        fs::write(source.join(name), "old").unwrap();
+        fs::write(dest.join("source").join(name), "existing").unwrap();
+    }
+    let job = start_local(Operation::Move, vec![source.clone()], dest.clone(), None);
+    let next_conflict = || {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(c) = job.progress.lock().unwrap().conflict.take() {
+                return c;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let conflict = next_conflict();
+    let first = conflict.path.file_name().unwrap().to_owned();
+    // Edited before it is read: the new content is what gets moved.
+    fs::write(source.join(&first), "edited in time").unwrap();
+    conflict.reply.send(Decision::Overwrite).unwrap();
+    let conflict = next_conflict();
+    fs::write(source.join("late"), "keep me").unwrap();
+    fs::write(source.join(&first), "changed after it was copied").unwrap();
+    conflict.reply.send(Decision::Overwrite).unwrap();
+    assert_eq!(wait(&job, Decision::Cancel), None);
+    assert_eq!(job.progress.lock().unwrap().kept, 2);
+    let read = |p: std::path::PathBuf| fs::read_to_string(p).unwrap();
+    assert_eq!(read(source.join("late")), "keep me");
+    assert_eq!(read(source.join(&first)), "changed after it was copied");
+    assert_eq!(read(dest.join("source").join(&first)), "edited in time");
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 2);
+    assert_eq!(read(dest.join("source/done/file")), "moved");
+}
+#[test]
+fn refresh_keeps_the_panel_usable_and_navigation_does_not() {
+    let d = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(d.path().join(name), "").unwrap();
+    }
+    let mut panel = settled_panel(d.path());
+    panel.cursor = 2;
+    fs::remove_file(d.path().join("a")).unwrap();
+    panel.refresh();
+    assert!(panel.is_busy() && !panel.loading);
+    assert_eq!(panel.current().unwrap().name, "b");
+    panel.step(1); // Movement during the refresh must survive it.
+    let until = Instant::now() + Duration::from_secs(5);
+    while panel.is_busy() {
+        panel.poll();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(panel.entries.len(), 2);
+    assert_eq!(panel.current().unwrap().name, "c");
+    panel.reveal = Some(d.path().join("never").into());
+    panel.refresh();
+    while panel.is_busy() {
+        panel.poll();
+    }
+    assert!(panel.reveal.is_none());
+    panel.navigate(d.path().into());
+    assert!(panel.loading && panel.entries.is_empty());
 }
 #[test]
 fn cancelled_archive_does_not_return_a_mount() {
@@ -377,9 +531,9 @@ fn stale_directory_result_cannot_replace_new_location() {
 }
 #[test]
 fn unicode_wildcards() {
-    assert!(mc::app::wildcard("*.rs", "hello.rs"));
-    assert!(mc::app::wildcard("?afé", "café"));
-    assert!(!mc::app::wildcard("*.rs", "hello.txt"));
+    assert!(mc::util::wildcard("*.rs", "hello.rs"));
+    assert!(mc::util::wildcard("?afé", "café"));
+    assert!(!mc::util::wildcard("*.rs", "hello.txt"));
 }
 #[test]
 fn explicit_rename_refuses_existing_files_and_directories() {
@@ -421,17 +575,20 @@ fn render_small_and_normal_terminals() {
             });
             term.draw(|f| mc::ui::draw(f, &mut app)).unwrap();
             if w >= 36 && h >= 10 {
-                assert_eq!(
-                    app.menu_area.y, 1,
-                    "dropdown must anchor beneath the menu bar"
-                );
-                assert!(app.menu_area.right() <= w);
+                let rows: Vec<_> = app
+                    .hits
+                    .iter()
+                    .filter(|(_, hit)| matches!(hit, mc::app::Hit::MenuItem(_)))
+                    .map(|(area, _)| *area)
+                    .collect();
+                assert_eq!(rows[0].y, 2, "dropdown must anchor beneath the menu bar");
+                assert!(rows[0].right() < w);
                 assert!(
-                    app.menu_area.bottom() < h,
+                    rows.last().unwrap().bottom() + 1 < h,
                     "dropdown must preserve the shortcut bar"
                 );
                 let state = app.menu.as_ref().unwrap();
-                assert!(state.cursor < state.offset + app.menu_area.height as usize - 2);
+                assert!(state.cursor < state.offset + rows.len());
             }
         }
     }
@@ -707,6 +864,71 @@ fn encrypted_archives_retry_and_reuse_session_password() {
     }
 }
 #[test]
+fn encrypted_folders_are_copied_after_a_rejected_password() {
+    for (format, headers) in [("zip", false), ("7z", false), ("7z", true), ("rar", false)] {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join(format!("locked.{format}"));
+        encrypted_fixture(&file, format, headers);
+        let (tx, rx) = std::sync::mpsc::channel::<mc::vfs::AuthRequest>();
+        std::thread::spawn(move || {
+            for password in ["wrong", "correct"] {
+                let Ok(request) = rx.recv() else { return };
+                let _ = request
+                    .reply
+                    .send(Some(mc::vfs::Secret::new(password.into())));
+            }
+        });
+        let ctx = Context {
+            auth: Some(tx),
+            ..Default::default()
+        };
+        let root = archives::open(file.into(), &ctx, |_| {}).unwrap();
+        let out = d.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let sources = vec![root.join("folder")];
+        let job = jobs::start(Operation::Copy, sources, out.clone().into(), ctx);
+        let error = wait(&job, Decision::Cancel);
+        assert_eq!(error, None, "{format} headers={headers}");
+        assert_eq!(
+            fs::read(out.join("folder/secret.txt")).unwrap(),
+            b"secret contents"
+        );
+        assert_eq!(job.progress.lock().unwrap().bytes, 15);
+    }
+}
+#[test]
+fn copying_whole_archives_matches_reading_each_member() {
+    fn compare(from: &VfsPath, to: &Path) -> usize {
+        let mut files = 0;
+        for (path, meta) in from.read_dir(&Context::default()).unwrap() {
+            let to = to.join(path.file_name().unwrap());
+            if meta.kind == mc::vfs::Kind::Directory {
+                files += compare(&path, &to);
+            } else {
+                assert_eq!(read_virtual(path), fs::read(&to).unwrap());
+                files += 1;
+            }
+        }
+        files
+    }
+    for name in ["tree.rar", "tree.7z"] {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let root = archives::open(fixture.into(), &Context::default(), |_| {}).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let entries = root.read_dir(&Context::default()).unwrap();
+        let job = jobs::start(
+            Operation::Copy,
+            entries.into_iter().map(|(p, _)| p).collect(),
+            out.path().into(),
+            Context::default(),
+        );
+        assert_eq!(wait(&job, Decision::Cancel), None, "{name}");
+        assert!(compare(&root, out.path()) > 0);
+    }
+}
+#[test]
 fn archive_metadata_copy_lifetime_and_read_only_capabilities() {
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("test.tar");
@@ -815,10 +1037,17 @@ fn metadata_browsing_does_not_decode_corrupt_payload() {
         )
         .is_err()
     );
-    assert!(
-        bytes.is_empty(),
-        "validation must not release corrupt plaintext"
+    // A copy checks the content before the file appears.
+    let out = d.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let job = jobs::start(
+        Operation::Copy,
+        vec![p],
+        out.clone().into(),
+        Context::default(),
     );
+    assert!(wait(&job, Decision::Cancel).is_some());
+    assert_eq!(fs::read_dir(out).unwrap().count(), 0);
 }
 
 #[cfg(unix)]

@@ -4,9 +4,13 @@ mod ftp;
 mod ssh;
 
 use super::*;
+use crate::util::lock;
 use anyhow::{Context as _, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::{
+    net::{TcpStream, ToSocketAddrs},
+    time::Instant,
+};
 use url::Url;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,7 +59,11 @@ impl Endpoint {
             if protocol == Protocol::Ftp {
                 "anonymous".into()
             } else {
-                std::env::var("USER").or_else(|_| std::env::var("USERNAME"))?
+                // Empty if unknown; the SSH configuration may still supply one.
+                ["USER", "USERNAME", "LOGNAME"]
+                    .iter()
+                    .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                    .unwrap_or_default()
             }
         } else {
             decode(uri.username())?
@@ -194,6 +202,34 @@ pub fn connect_path(value: &str, ctx: &Context) -> Result<VfsPath> {
         }
     };
     Ok(VfsPath::new(fs, path))
+}
+/// One reusable connection. Users take it out, and return it only while the protocol is
+/// in a known state; anything else is dropped so that a later operation reconnects.
+struct Idle<T>(std::sync::Mutex<Option<(T, Instant)>>);
+impl<T> Default for Idle<T> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<T> Idle<T> {
+    /// Nothing is ever sent twice after a failure, so a mutation, or any use after a pause,
+    /// first checks that the connection is still alive.
+    fn take(&self, mutation: bool, ping: impl FnOnce(&mut T) -> Result<()>) -> Option<T> {
+        let (mut connection, since) = lock(&self.0).take()?;
+        if (mutation || since.elapsed() > Duration::from_secs(5)) && ping(&mut connection).is_err()
+        {
+            return None;
+        }
+        Some(connection)
+    }
+    fn put(&self, connection: T) {
+        let old = lock(&self.0).replace((connection, Instant::now()));
+        drop(old); // Closing a connection may block; the lock is already released.
+    }
+}
+fn is_missing(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 fn missing() -> anyhow::Error {
     io::Error::new(io::ErrorKind::NotFound, "Remote path does not exist").into()

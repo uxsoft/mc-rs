@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 
@@ -27,26 +28,43 @@ def metadata(path, follow=False):
     return dict(kind=kind, size=s.st_size, modified=max(0, int(s.st_mtime)), mode=stat.S_IMODE(s.st_mode))
 
 
-def main():
-    r = request()
+def sync(fd):
+    """Flush to disk, reporting in so that the client does not time out."""
+    errors = []
+
+    def run():
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        thread.join(3)
+        if thread.is_alive():
+            reply(dict(wait=True))
+    if errors:
+        raise errors[0]
+
+
+def handle(r):
     op, path = r["op"], r["path"]
-    if op == "metadata":
+    if op == "ping":
+        reply(None)
+    elif op == "metadata":
         reply(metadata(path, r["follow"]))
     elif op == "list_stream":
         with os.scandir(path) as listing:
             for i, entry in enumerate(listing):
                 if i >= 100000:
                     raise ValueError("Remote directory exceeds 100,000 entries")
-                reply(dict(name=entry.name, **metadata(entry.path)))
+                try:
+                    info = metadata(entry.path)
+                except FileNotFoundError:
+                    continue  # Deleted since it was listed.
+                reply(dict(name=entry.name, **info))
         reply(None)
-    elif op == "list":
-        entries = []
-        with os.scandir(path) as listing:
-            for entry in listing:
-                if len(entries) >= 100000:
-                    raise ValueError("Remote directory exceeds 100,000 entries")
-                entries.append(dict(name=entry.name, **metadata(entry.path)))
-        reply(entries)
     elif op == "canonical":
         reply(os.path.realpath(path))
     elif op == "readlink":
@@ -109,7 +127,7 @@ def main():
                         f.flush()
                         if os.fstat(f.fileno()).st_size != chunk["size"]:
                             raise ValueError("Incomplete SSH upload; destination was not published")
-                        os.fsync(f.fileno())
+                        sync(f.fileno())
                         break
                     length = chunk["write"]
                     if not 0 <= length <= 65536:
@@ -121,8 +139,12 @@ def main():
                     reply(None)
             if chunk.get("modified") is not None:
                 os.utime(stage, (chunk["modified"], chunk["modified"]))
-            if chunk.get("mode") is not None:
-                os.chmod(stage, chunk["mode"] & 0o777)
+            mode = chunk.get("mode")
+            if mode is None:  # mkstemp made a private file.
+                umask = os.umask(0o077)
+                os.umask(umask)
+                mode = 0o666 & ~umask
+            os.chmod(stage, mode & 0o777)
             if r["overwrite"]:
                 os.replace(stage, path)
             else:
@@ -137,9 +159,22 @@ def main():
         raise ValueError("Unsupported SSH filesystem operation")
 
 
+def main():
+    # Short operations share one process. An open file keeps its own until the end, because
+    # a failure would leave the client's remaining data unread.
+    while True:
+        r = request()
+        try:
+            handle(r)
+        except EOFError:
+            raise
+        except Exception as error:
+            reply(dict(error=str(error), missing=isinstance(error, OSError) and error.errno == errno.ENOENT))
+        if r.get("op") in ("read", "write"):
+            return
+
+
 try:
     main()
-except EOFError:
+except (EOFError, BrokenPipeError):
     pass
-except Exception as error:
-    reply(dict(error=str(error), missing=isinstance(error, OSError) and error.errno == errno.ENOENT))

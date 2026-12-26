@@ -1,4 +1,7 @@
-use crate::vfs::{Context, Kind, VfsPath};
+use crate::{
+    task::{Task, guard},
+    vfs::{Context, Kind, VfsPath},
+};
 use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet},
@@ -16,6 +19,8 @@ pub struct Entry {
     pub name: String,
     pub directory: bool,
     pub link: bool,
+    /// Shown for information only; it cannot be viewed or copied.
+    pub unsupported: bool,
     pub size: u64,
     pub modified: SystemTime,
 }
@@ -33,23 +38,21 @@ pub struct DirectorySize {
 }
 struct SizeScan {
     path: VfsPath,
-    cancel: Arc<AtomicBool>,
-    receiver: mpsc::Receiver<DirectorySize>,
-}
-impl Drop for SizeScan {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
+    task: Task<DirectorySize>,
 }
 /// Logical bytes, including hidden files and link lengths, without following symlinks.
 pub fn directory_size(path: &VfsPath, cancel: &AtomicBool) -> DirectorySize {
-    scan_size(path, cancel, &Context::default())
+    scan_size(
+        path,
+        &|| cancel.load(Ordering::Relaxed),
+        &Context::default(),
+    )
 }
-fn scan_size(path: &VfsPath, cancel: &AtomicBool, ctx: &Context) -> DirectorySize {
+fn scan_size(path: &VfsPath, cancelled: &dyn Fn() -> bool, ctx: &Context) -> DirectorySize {
     let mut total = DirectorySize::default();
     let mut pending = vec![(path.clone(), path.metadata(false, ctx))];
     while let Some((path, meta)) = pending.pop() {
-        if cancel.load(Ordering::Relaxed) {
+        if cancelled() {
             break;
         }
         match meta {
@@ -69,7 +72,9 @@ enum ListingEvent {
 }
 struct Listing {
     receiver: mpsc::Receiver<ListingEvent>,
-    first: bool,
+    /// A refresh collects entries here and swaps them in once complete, so that the panel
+    /// stays usable meanwhile. Navigation shows entries as they arrive.
+    offscreen: Option<Vec<Entry>>,
     cancel: Arc<AtomicBool>,
 }
 impl Drop for Listing {
@@ -87,6 +92,7 @@ pub struct Panel {
     pub selected: HashSet<VfsPath>,
     pub hidden: bool,
     pub sort: Sort,
+    /// The panel shows a new location whose listing is not complete yet.
     pub loading: bool,
     pub error: Option<String>,
     pending: Option<Listing>,
@@ -109,7 +115,7 @@ impl Panel {
             selected: HashSet::new(),
             hidden: true,
             sort: Sort::Name,
-            loading: false,
+            loading: true,
             error: None,
             pending: None,
             reveal: None,
@@ -120,28 +126,24 @@ impl Panel {
         p
     }
     pub fn refresh(&mut self) {
-        if self.reveal.is_none() {
-            self.reveal = self.current().map(|e| e.path.clone());
-        }
-        self.size_scan = None;
-        self.directory_sizes.clear();
         let path = self.path.clone();
         let hidden = self.hidden;
         let (tx, rx) = mpsc::sync_channel(2);
-        self.loading = true;
-        self.error = None;
+        if self.loading {
+            self.entries.clear();
+        }
         let ctx = Context {
             cancel: Arc::new(AtomicBool::new(false)),
             ..self.context.clone()
         };
         self.refreshed = Instant::now();
         self.pending = Some(Listing {
-            first: true,
+            offscreen: (!self.loading).then(Vec::new),
             receiver: rx,
             cancel: ctx.cancel.clone(),
         });
         std::thread::spawn(move || {
-            let result = (|| {
+            let result = guard(|| {
                 let mut entries = vec![];
                 path.fs.visit_dir(&path.path, &ctx, &mut |entry| {
                     ctx.check()?;
@@ -166,6 +168,7 @@ impl Panel {
                                     .metadata(true, &ctx)
                                     .is_ok_and(|m| m.kind == Kind::Directory)),
                         link: m.kind == Kind::Symlink,
+                        unsupported: m.kind == Kind::Unsupported,
                         size: m.size,
                         modified: m.modified,
                         name,
@@ -180,14 +183,14 @@ impl Panel {
                     tx.send(ListingEvent::Batch(entries))?;
                 }
                 Ok(())
-            })();
+            });
             let _ = tx.send(ListingEvent::Done(result));
         });
     }
     pub fn auto_refresh(&mut self) {
         let interval = if self.path.fs.is_remote() { 15 } else { 3 };
         if (self.path.local_path().is_some() || self.path.fs.is_remote())
-            && !self.loading
+            && !self.is_busy()
             && self.selected.is_empty()
             && self.refreshed.elapsed() > Duration::from_secs(interval)
         {
@@ -202,30 +205,38 @@ impl Panel {
             .or_else(|| self.current().map(|e| e.path.clone()));
         let mut changed = false;
         for _ in 0..8 {
-            let event = self
-                .pending
-                .as_ref()
-                .and_then(|p| p.receiver.try_recv().ok());
-            let Some(event) = event else {
+            let Some(listing) = &mut self.pending else {
                 break;
             };
-            if self.pending.as_ref().unwrap().first {
-                self.entries.clear();
-                self.pending.as_mut().unwrap().first = false;
-                changed = true;
-            }
+            let event = match listing.receiver.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    ListingEvent::Done(Err(anyhow::anyhow!("Directory listing stopped")))
+                }
+            };
             match event {
                 ListingEvent::Batch(entries) => {
-                    self.entries.extend(entries);
-                    changed = true;
+                    if let Some(offscreen) = &mut listing.offscreen {
+                        offscreen.extend(entries);
+                    } else {
+                        self.entries.extend(entries);
+                        changed = true;
+                    }
                 }
                 ListingEvent::Done(result) => {
+                    if let Some(entries) = listing.offscreen.take() {
+                        self.entries = entries;
+                    }
+                    changed = true;
                     self.pending = None;
                     self.loading = false;
                     self.refreshed = Instant::now();
                     self.error = result.err().map(|e| e.to_string());
                     let paths = self.entries.iter().map(|e| &e.path).collect::<HashSet<_>>();
                     self.selected.retain(|p| paths.contains(p));
+                    self.size_scan = None;
+                    self.directory_sizes.clear();
                     break;
                 }
             }
@@ -238,7 +249,14 @@ impl Panel {
             } else {
                 self.cursor = self.cursor.min(self.entries.len());
             }
+            if self.pending.is_none() {
+                self.reveal = None; // Never jump to a name that turns up much later.
+            }
         }
+    }
+    /// A listing is running, whether for a new location or a refresh.
+    pub fn is_busy(&self) -> bool {
+        self.pending.is_some()
     }
     /// Keep at most one directory traversal running per panel.
     pub fn poll_sizes(&mut self) {
@@ -249,13 +267,16 @@ impl Panel {
         {
             self.size_scan = None;
         }
-        if let Some(result) = self
-            .size_scan
-            .as_ref()
-            .and_then(|scan| scan.receiver.try_recv().ok())
+        if let Some(scan) = &mut self.size_scan
+            && let Some(result) = scan.task.poll()
         {
-            let scan = self.size_scan.take().unwrap();
-            self.directory_sizes.insert(scan.path.clone(), result);
+            let failed = DirectorySize {
+                bytes: 0,
+                errors: 1,
+            };
+            self.directory_sizes
+                .insert(scan.path.clone(), result.unwrap_or(failed));
+            self.size_scan = None;
         }
         if self.size_scan.is_none() && !self.loading {
             let path = self
@@ -269,24 +290,16 @@ impl Panel {
                 })
                 .map(|entry| entry.path.clone());
             if let Some(path) = path {
-                let (tx, receiver) = mpsc::channel();
-                let cancel = Arc::new(AtomicBool::new(false));
-                let worker_cancel = cancel.clone();
-                let worker_path = path.clone();
                 let ctx = Context {
-                    cancel: cancel.clone(),
+                    cancel: Arc::default(),
                     ..self.context.clone()
                 };
-                std::thread::spawn(move || {
-                    let size = scan_size(&worker_path, &worker_cancel, &ctx);
-                    if !worker_cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(size);
-                    }
-                });
+                let worker_path = path.clone();
                 self.size_scan = Some(SizeScan {
                     path,
-                    cancel,
-                    receiver,
+                    task: Task::spawn(ctx, move |ctx| {
+                        Ok(scan_size(&worker_path, &|| ctx.check().is_err(), ctx))
+                    }),
                 });
             }
         }
@@ -364,8 +377,11 @@ impl Panel {
         self.reveal = None;
         self.cursor = 0;
         self.offset = 0;
-        self.entries.clear();
+        self.error = None;
         self.selected.clear();
+        self.directory_sizes.clear();
+        self.size_scan = None;
+        self.loading = true;
         self.refresh();
     }
     pub fn parent(&mut self) {

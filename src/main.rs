@@ -1,8 +1,4 @@
 use anyhow::Result;
-use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture},
-    execute,
-};
 use std::{
     io::{self, IsTerminal},
     path::PathBuf,
@@ -11,7 +7,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "mc-rs — dual-panel file manager\nUsage: mc-rs [LEFT_DIRECTORY] [RIGHT_DIRECTORY]\nF1 help · F3 viewer · F4 editor · F5 copy · F6 move · F7 mkdir · F8 delete · F9 menu · F10 quit\nRemote URLs: ftp://, sftp://, ssh:// (SSH helper requires Python 3).\nArchives: ZIP, RAR, tar, 7z, gzip (read-only). Requires libarchive; cat must be on PATH for Enter/double-click."
+            "mc-rs — dual-panel file manager\nUsage: mc-rs [LEFT_DIRECTORY] [RIGHT_DIRECTORY]\nF1 help · F3 viewer · F4 editor · F5 copy · F6 move · F7 mkdir · F8 delete · F9 menu · F10 quit\nRemote URLs: ftp://, sftp://, ssh:// (SSH helper requires Python 3).\nArchives: ZIP, RAR, tar, 7z, gzip (read-only). Links inside archives are listed but not extracted."
         );
         return Ok(());
     }
@@ -47,20 +43,14 @@ fn main() -> Result<()> {
             app.connect_url(value.into(), panel);
         }
     }
-    let mut terminal = ratatui::init();
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
-        ratatui::restore();
-        hook(info);
-    }));
+    mc::terminal::install_panic_hook();
+    let mut terminal = mc::terminal::enter()?;
     let result = (|| {
-        execute!(io::stdout(), EnableMouseCapture)?;
         (app.image_picker, app.startup_keys) = mc::viewer::detect_terminal();
         let result = app.run(&mut terminal);
         mc::viewer::clear_graphics(&app.image_picker)?;
         result
     })();
-    mc::external::suspend();
+    mc::terminal::leave();
     result
 }

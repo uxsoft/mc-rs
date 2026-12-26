@@ -26,10 +26,10 @@ with tempfile.TemporaryDirectory(prefix='mc-archive-') as tmp:
         assert b'25' in output and b'1 selected' in output, output[-4000:]
         send(b'\x1b[H'); send(b'\x1b[B'); send(b'\r')  # folder
         send(b'\x1b[B'); send(b'\x1bOR')  # F3
-        wait_for(lambda: b'Unlock archive' in output)
+        session.prompt(b'Unlock archive')
         output.clear(); send(b'wrong'); send(b'\x0c')
         assert b'wrong' not in output  # Typed password must never be rendered.
-        send(b'\r'); pump(.5); send(b'\x0c')
+        send(b'\r'); pump(.7); send(b'\x0c')
         assert b'Password rejected' in output
         output.clear(); send(b'correct'); send(b'\x0c')
         assert b'correct' not in output
@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix='mc-archive-') as tmp:
         assert sorted(p.name for p in left.iterdir()) == ['locked.zip']
         # Reopening starts a fresh session; cancel its password prompt safely.
         send(b'\x1b[B'); send(b'\r'); send(b'\x1b[B'); send(b'\r'); send(b'\x1b[B')
-        output.clear(); send(b'\x1bOR'); wait_for(lambda: b'Unlock archive' in output)
+        output.clear(); send(b'\x1bOR'); session.prompt(b'Unlock archive')
         send(b'\x1b'); pump(.3); send(b'\x1b')
         send(b'\x1b[21~'); pump(.3)
         session.wait_exit()
