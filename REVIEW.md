@@ -102,7 +102,7 @@ In suggested order:
 7. **FTPS.**
 8. **Smaller limits:** looking up one FTP file lists its whole parent folder, and RAR files that are remote or inside another archive are limited to 64 MiB.
 
-Replacing the viewer with [BiteFoundry/preview](https://github.com/BiteFoundry/preview) is a separate Backlog ticket. It is not published on crates.io, so depending on it would block publishing mc-rs.
+The question of replacing the viewer with [BiteFoundry/preview](https://github.com/BiteFoundry/preview) is settled: the built-in viewer gained SVG, HTML, and Office previews instead. See the last entry in [PLAN.md](PLAN.md).
 
 ## Checks
 

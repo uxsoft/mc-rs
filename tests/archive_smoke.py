@@ -56,3 +56,28 @@ with tempfile.TemporaryDirectory(prefix='mc-archive-') as tmp:
         print('Archive PTY passed: metadata size, masked password retry/cancel, built-in viewer, cached password, copy, read-only guard, parent exit')
     finally:
         session.close()
+    # A rendered document inside an encrypted archive uses the same prompt, and leaves nothing behind.
+    pages, cache = root / 'pages', root / 'cache'
+    pages.mkdir(); cache.mkdir()
+    shutil.copy(project / 'tests/fixtures/locked-page.zip', pages / 'locked.zip')
+    session = Terminal([binary, pages, right], rows=30, columns=110, env={'TMPDIR': cache})
+    output = session.output
+    send = session.send
+    try:
+        session.wait_for(b'locked.zip')
+        send(b'\x1b[B'); send(b'\r')
+        session.wait_for(b'page.html')
+        send(b'\x1b[B'); send(b'\x1bOR')
+        session.prompt(b'Unlock archive')
+        output.clear(); send(b'correct\r')
+        session.wait_for(b'HTML')
+        session.pump(.4); output.clear(); send(b'\x0c')
+        session.wait_for(b'archive page content')
+        assert b'Locked heading' in output and b'HIDDEN' not in output
+        send(b'\x1b'); session.pump(.3)
+        send(b'\x1b[21~'); session.pump(.3)
+        session.wait_exit()
+        assert not list(cache.iterdir()), 'Viewer temporary paths leaked'
+        print('Archive PTY passed: rendered HTML from an encrypted archive')
+    finally:
+        session.close()

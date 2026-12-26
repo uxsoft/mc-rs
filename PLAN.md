@@ -65,7 +65,7 @@ Modules (dependencies point from `app`/`ui` down to `util`; `vfs` never imports 
 | `ui` | Ratatui rendering, layout, theme; records the clickable regions of each frame |
 | `menu` | Menu contents and the `Action` each item triggers |
 | `panel` | Directory location, listing, sorting, selection, cursor, and off-screen refresh |
-| `viewer` | Built-in file viewer: text, Markdown, images, PDF |
+| `viewer` | Built-in file viewer: text, Markdown, HTML, SVG, Office text, images, PDF |
 | `jobs` | Background operation planning, execution, progress, conflicts, and cancellation |
 | `task` | One-shot workers and conversion of worker panics into errors |
 | `vfs` | Backend trait, session-aware paths, metadata, read/write handles, cancellation/authentication |
@@ -417,4 +417,13 @@ Deferred backlog: FTPS, remote editing/bookmarks, complete/system SSH config and
 - Replaced libarchive with the `tar` crate, split archives into one driver per format, listed unsupported entries as blocked, and extracted many members in one pass.
 - Reused one idle connection per FTP/SSH session, and used server-side rename for moves within a server.
 - Split `app.rs`, added one focus order and recorded click regions, and made Enter use the built-in viewer.
-- Next action: run CI on all four platforms, then pick up the roadmap. Replacing the viewer with BiteFoundry/preview is a separate ticket.
+
+### 2026-12-26: SVG, HTML, and Office previews
+
+- Decided with the user: extend the built-in viewer rather than depend on or launch BiteFoundry/preview. Re-checked at v0.3.3: its crates are not on crates.io, which `cargo publish` requires; its TUI exists only in the binary; and its library needs whole files in memory. Tabs and search stay out of scope.
+- SVG renders through `resvg` with loading code adapted from preview (MIT, see THIRD_PARTY_NOTICES.md), HTML through `html2text`, Excel through `calamine`, Word and PowerPoint through `quick-xml`. The rendered view opens first; `s` switches HTML and SVG to source. Failed or oversized documents fall back to source or bytes.
+- Documents never load external references; tests watch a local listener and a local file. HTML nested over 1000 levels opens as source, because the parser's time grows with the square of the depth.
+- SVG text needs installed fonts. Generic families fall back to an installed font, since the library's defaults name Windows fonts and text would otherwise vanish.
+- The Linux x64 release binary grew from 19.7 MB to 26.8 MB.
+- Validation passed on Linux x64: formatting, strict Clippy, all Rust tests, release build, `cargo publish --dry-run`, and the terminal, archive, viewer (half-block and Kitty), large-directory, and FTP/SFTP/SSH suites. Not run: `openssh_server.py` (no sshd here) and the other three platforms.
+- Next action: run CI on all four platforms, then pick up the roadmap.
