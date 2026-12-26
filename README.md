@@ -35,7 +35,15 @@ mise exec cargo:mc-rs -- mc-rs --version
 mise exec cargo:mc-rs -- mc-rs
 ```
 
-This explicitly uses Cargo source installation. Without `MISE_CARGO_BINSTALL=false`, mise can install matching prebuilt GitHub release binaries using the package’s cargo-binstall metadata. For bare `mc-rs` in Fish, put `mise activate fish | source` in `~/.config/fish/config.fish` and open a new terminal.
+[reel-registry](https://github.com/uxsoft/reel-registry) offers the prebuilt binary for Linux x64 and macOS ARM64 through mise. There the command is `mc`:
+
+```sh
+mise settings add aqua.registries https://github.com/uxsoft/reel-registry
+mise use -g aqua:mc-rs
+mc
+```
+
+The `cargo:mc-rs` commands above explicitly use Cargo source installation. Without `MISE_CARGO_BINSTALL=false`, mise can install matching prebuilt GitHub release binaries using the package’s cargo-binstall metadata. For bare `mc-rs` in Fish, put `mise activate fish | source` in `~/.config/fish/config.fish` and open a new terminal.
 
 Set your terminal font to a [Nerd Font](https://www.nerdfonts.com/) (use a Mono variant for consistent cell spacing) to display file type icons. Both panels show icons for directories, symlinks, archives, source code, documents, media, and other common file types, including inside archives. Unknown types use a generic file icon. Icons are always enabled; fonts without these glyphs may show empty boxes or unrelated characters.
 
@@ -50,7 +58,7 @@ Alacritty inherits this family for bold and italic text unless explicitly overri
 
 F3, Enter, and double-click open a regular file in the built-in read-only viewer. F4 uses `VISUAL`, then `EDITOR`, then `vi` on Unix or `notepad` on Windows. Editor arguments are parsed as quoted words and invoked directly; shell expressions are not evaluated.
 
-Linux and macOS binaries dynamically link OpenSSL 3, which must also be installed on the destination machine. Older versions also needed libarchive. [CI run 6](https://github.com/uxsoft/mc-rs/actions/runs/34316119517) passed native builds, Rust tests, and Clippy on Linux x64/ARM64, macOS ARM64, and Windows x64, then published 0.2.6. Interactive remote runtime testing has been performed on Linux x64; other clients still need that coverage.
+The prebuilt Linux binaries need glibc 2.35 or newer (Ubuntu 22.04+). The prebuilt Linux and macOS binaries contain OpenSSL, so nothing else has to be installed. Up to 0.2.17 they needed OpenSSL 3 and libarchive. Builds from source link the system's OpenSSL 3, unless you add `--features vendored-openssl`, which needs Perl and `make`. [CI run 6](https://github.com/uxsoft/mc-rs/actions/runs/34316119517) passed native builds, Rust tests, and Clippy on Linux x64/ARM64, macOS ARM64, and Windows x64, then published 0.2.6. Interactive remote runtime testing has been performed on Linux x64; other clients still need that coverage.
 
 ## Everyday operations
 

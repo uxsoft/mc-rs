@@ -7,6 +7,7 @@ temporary. No host SSH configuration or external servers are modified.
 import errno
 import os
 from pathlib import Path
+import shlex
 import socket
 import subprocess
 import sys
@@ -252,7 +253,7 @@ def ssh_server(root, *keys, allow_sftp=True):
 def main():
     project = Path(__file__).resolve().parents[1]
     # Build before isolating HOME so Cargo/rustup keep their normal toolchain.
-    output = subprocess.check_output(["cargo", "test", "--locked", "--test", "remote", "--no-run", "--message-format=json"], cwd=project, text=True)
+    output = subprocess.check_output(["cargo", "test", "--locked", "--test", "remote", "--no-run", "--message-format=json", *shlex.split(os.environ.get("MC_TEST_CARGO_ARGS", ""))], cwd=project, text=True)
     import json
     artifacts = [json.loads(line) for line in output.splitlines()]
     executable = next(a["executable"] for a in artifacts if a.get("reason") == "compiler-artifact" and a.get("executable") and a["target"]["name"] == "remote")
