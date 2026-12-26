@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import zipfile
 import struct
 import zlib
 
@@ -31,6 +32,15 @@ with tempfile.TemporaryDirectory(prefix="mc-viewer-") as tmp:
         png += chunk(b"IDAT", zlib.compress((b"\0" + bytes([233, 47, 71]) * 32) * 32)) + chunk(b"IEND", b"")
         (left / "03.png").write_bytes(png)
     (left / "05.pdf").write_bytes(b"%PDF-broken")
+    (left / "06.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">\n'
+        '<rect width="32" height="32" fill="rgb(233,47,71)"/>\n</svg>\n')
+    (left / "07.html").write_text(
+        "<!doctype html><title>t</title><h1>Page heading</h1>\n"
+        "<script>SCRIPT_SOURCE</script><p>Page <b>body</b> text</p>\n")
+    with zipfile.ZipFile(left / "08.docx", "w", zipfile.ZIP_DEFLATED) as document:
+        document.writestr("_rels/.rels", '<Relationships><Relationship Id="a" Type="x/officeDocument" Target="word/document.xml"/></Relationships>')
+        document.writestr("word/document.xml", '<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Word body text</w:t></w:r></w:p></w:body></w:document>')
     originals = {p.name: p.read_bytes() for p in left.iterdir()}
     session = Terminal([binary, left, right], rows=30, columns=110, env={"TMPDIR": cache, "NO_COLOR": "1", **{name: None for name in ("KITTY_WINDOW_ID", "TERM_PROGRAM", "LC_TERMINAL", "TMUX", "WEZTERM_EXECUTABLE", "KONSOLE_VERSION")}}, kitty=kitty)
     output = session.output
@@ -126,6 +136,34 @@ with tempfile.TemporaryDirectory(prefix="mc-viewer-") as tmp:
         wait_for(b"page 1/2")
         open_next()
         wait_for(b"Cannot view file")
+        open_next()
+        wait_for(b"SVG")
+        wait_for_image(known="MC_TEST_IMAGE" not in os.environ)
+        output.clear()
+        session.screen.cells.clear()
+        send(b"s")
+        wait_for(b"SVG source")
+        wait_for(b"</")
+        output.clear()
+        session.screen.cells.clear()
+        send(b"s")
+        wait_for_image(known="MC_TEST_IMAGE" not in os.environ)
+        open_next()
+        wait_for(b"Page heading")
+        repaint()
+        wait_for(b"HTML")
+        assert b"SCRIPT_SOURCE" not in output
+        send(b"s")
+        wait_for(b"SCRIPT_SOURCE")
+        send(b"s")
+        pump(0.3)
+        repaint()
+        wait_for(b"Page heading")
+        assert b"SCRIPT_SOURCE" not in output
+        open_next()
+        pump(0.4)
+        repaint()
+        wait_for(b"Word body text")
         send(b"\x1b")
         repaint()
         wait_for(b"01.txt")
@@ -134,6 +172,6 @@ with tempfile.TemporaryDirectory(prefix="mc-viewer-") as tmp:
         assert not list(cache.iterdir()), "Viewer temporary paths leaked"
         send(b"\x1b[21~")
         session.wait_exit()
-        print("Viewer PTY passed: menu/F3, 100,001 rows, keyboard/mouse scroll, resize, Markdown, images, PDF pages, read-only keys, errors, cleanup")
+        print("Viewer PTY passed: menu/F3, 100,001 rows, keyboard/mouse scroll, resize, Markdown, images, PDF pages, SVG, HTML, source toggle, Word, read-only keys, errors, cleanup")
     finally:
         session.close()

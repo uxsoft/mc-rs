@@ -262,6 +262,7 @@ def main():
         root = tmp / "files"
         root.mkdir()
         (root / "hello.txt").write_text("hello world")
+        (root / "page.html").write_text("<h1>Remote page</h1><script>HIDDEN</script>")
         (root / "folder").mkdir()
         with zipfile.ZipFile(root / "sample.zip", "w") as archive:
             archive.writestr("inside.txt", "archive payload")
