@@ -17,7 +17,7 @@ Ctrl+S / Alt+S  Quick search / next match
 Ctrl+U  Swap panels    Alt+O  Other panel to current directory
 F2 rename   F3 viewer   F4 editor   F5 copy   F6 move
 F7 mkdir   F8 delete   F9 menu   F10 quit
-Viewer: Esc/q close · arrows/wheel scroll · +/- zoom · n/p PDF pages
+Viewer: Esc/q close · arrows/wheel scroll · +/- zoom · n/p PDF pages · s source
 Background jobs: c cancel · r retry failed · x clear finished
 Esc then digit is an alternative to F1–F10.
 Right-click selects; double-click opens.

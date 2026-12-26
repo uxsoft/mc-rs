@@ -1,6 +1,9 @@
 //! Read-only full-screen viewer. Each session owns its workers and private disk caches.
 mod graphics;
+mod html;
+mod office;
 mod store;
+mod svg;
 mod terminal;
 mod text;
 
@@ -12,6 +15,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use crossterm::event::{KeyCode, KeyEvent, MouseEventKind};
 use image::DynamicImage;
+use office::Office;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -31,12 +35,17 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use store::{Ink, Store};
 
 const LINE_LIMIT: usize = 256 * 1024;
+/// Larger documents open as source, which has no size limit.
+const HTML_LIMIT: u64 = 4 * 1024 * 1024;
+const SVG_LIMIT: u64 = 8 * 1024 * 1024;
 const PIXEL_LIMIT: u64 = 64 * 1024 * 1024;
+const SOURCE_REFRESH: Duration = Duration::from_millis(100);
+const RENDER_STACK: usize = 16 * 1024 * 1024;
 const BG: Color = Color::Rgb(19, 23, 31);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +55,9 @@ enum Format {
     Markdown,
     Image,
     Pdf,
+    Svg,
+    Html,
+    Office(Office),
     Binary,
 }
 impl Format {
@@ -56,11 +68,22 @@ impl Format {
             Self::Markdown => "Markdown",
             Self::Image => "Image",
             Self::Pdf => "PDF",
+            Self::Svg => "SVG",
+            Self::Html => "HTML",
+            Self::Office(kind) => kind.label(),
             Self::Binary => "Hex",
         }
     }
     fn graphics(&self) -> bool {
-        matches!(self, Self::Image | Self::Pdf)
+        matches!(self, Self::Image | Self::Pdf | Self::Svg)
+    }
+    /// Formats that can also be shown as highlighted source, with their rendering limit.
+    fn source_limit(&self) -> Option<u64> {
+        match self {
+            Self::Svg => Some(SVG_LIMIT),
+            Self::Html => Some(HTML_LIMIT),
+            _ => None,
+        }
     }
 }
 /// Only formats this build decodes. The short signatures of others, such as `P1`, and of BMP
@@ -83,6 +106,12 @@ fn detect(name: &std::path::Path, probe: &[u8]) -> Format {
     if is_image(probe) {
         return Format::Image;
     }
+    let extension = extension(name);
+    if probe.starts_with(b"PK\x03\x04")
+        && let Some(kind) = Office::from_extension(&extension)
+    {
+        return Format::Office(kind);
+    }
     if probe.contains(&0)
         || probe
             .iter()
@@ -93,11 +122,16 @@ fn detect(name: &std::path::Path, probe: &[u8]) -> Format {
     {
         return Format::Binary;
     }
-    let extension = name
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    match extension.as_str() {
+        "svg" => return Format::Svg,
+        "html" | "htm" | "xhtml" => return Format::Html,
+        "" => {
+            if let Some(format) = markup(probe) {
+                return format;
+            }
+        }
+        _ => {}
+    }
     if matches!(extension.as_str(), "md" | "markdown" | "mdown" | "mkd") {
         return Format::Markdown;
     }
@@ -110,10 +144,46 @@ fn detect(name: &std::path::Path, probe: &[u8]) -> Format {
     ) {
         return Format::Image;
     }
+    syntax(name, &extension, probe)
+}
+fn extension(name: &std::path::Path) -> String {
+    name.extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+/// Recognize extensionless SVG and HTML by their root, after any prolog and comments.
+fn markup(probe: &[u8]) -> Option<Format> {
+    let text = String::from_utf8_lossy(probe);
+    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let end = if rest.starts_with("<?") {
+            "?>"
+        } else if rest.starts_with("<!--") {
+            "-->"
+        } else {
+            break;
+        };
+        rest = rest.split_once(end)?.1.trim_start();
+    }
+    let starts = |prefix: &str| {
+        rest.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    };
+    if starts("<svg") || starts("<!doctype svg") {
+        Some(Format::Svg)
+    } else if starts("<html") || starts("<!doctype html") {
+        Some(Format::Html)
+    } else {
+        None
+    }
+}
+/// How the file is shown as text: highlighted when its language is known.
+fn syntax(name: &std::path::Path, extension: &str, probe: &[u8]) -> Format {
     let first = String::from_utf8_lossy(probe);
     let syntax = text::syntaxes()
         .find_syntax_by_extension(name.file_name().and_then(|s| s.to_str()).unwrap_or(""))
-        .or_else(|| text::syntaxes().find_syntax_by_extension(&extension))
+        .or_else(|| text::syntaxes().find_syntax_by_extension(extension))
         .or_else(|| text::syntaxes().find_syntax_by_first_line(first.lines().next().unwrap_or("")));
     syntax.map_or(Format::Text, |s| Format::Code(s.name.clone()))
 }
@@ -175,7 +245,7 @@ impl std::io::Seek for RasterInput<'_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Source {
     format: Option<Format>,
     store: Option<Arc<Mutex<Store>>>,
@@ -185,6 +255,14 @@ struct Source {
     done: bool,
     error: Option<String>,
     note: Option<String>,
+    /// Shown only with the source of a document that also has a rendered view.
+    source_note: Option<String>,
+}
+impl Source {
+    /// Input that can be displayed; a source index may still be growing behind it.
+    fn ready(&self) -> bool {
+        self.done || self.snapshot.is_some()
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Request {
@@ -193,6 +271,8 @@ struct Request {
     left: u64,
     page: usize,
     zoom: i8,
+    /// Show source instead of the rendered document.
+    source: bool,
     width: u16,
     height: u16,
 }
@@ -206,6 +286,9 @@ struct Reply {
     pages: usize,
     page: usize,
     error: Option<String>,
+    note: Option<String>,
+    /// Source or bytes stand in for the rendered document.
+    plain: bool,
 }
 impl Reply {
     fn empty(id: u64) -> Self {
@@ -219,6 +302,8 @@ impl Reply {
             pages: 0,
             page: 0,
             error: None,
+            note: None,
+            plain: false,
         }
     }
 }
@@ -237,22 +322,14 @@ pub struct Viewer {
 impl Viewer {
     pub fn open(path: VfsPath, ctx: Context, picker: Picker) -> Self {
         let title = path.display().to_string();
-        let source = Arc::new(Mutex::new(Source {
-            format: None,
-            store: None,
-            snapshot: None,
-            bytes: 0,
-            total: 0,
-            done: false,
-            error: None,
-            note: None,
-        }));
+        let source = Arc::new(Mutex::new(Source::default()));
         let desired = Arc::new(Mutex::new(Request {
             id: 0,
             top: 0,
             left: 0,
             page: 0,
             zoom: 0,
+            source: false,
             width: 1,
             height: 1,
         }));
@@ -279,13 +356,17 @@ impl Viewer {
             let ctx = ctx.clone();
             let desired = desired.clone();
             let result = result.clone();
-            std::thread::spawn(move || {
+            let worker = move || {
                 let mut cache = RenderCache::default();
                 let mut last = (u64::MAX, u64::MAX);
+                // Source of a rendered document grows on screen without a new revision.
+                let mut growing = false;
+                let mut drawn = Instant::now();
                 while ctx.check().is_ok() {
                     let request = *lock(&desired);
                     let rev = revision.load(Ordering::Acquire);
-                    if last == (request.id, rev) {
+                    if last == (request.id, rev) && !(growing && drawn.elapsed() >= SOURCE_REFRESH)
+                    {
                         std::thread::sleep(Duration::from_millis(30));
                         continue;
                     }
@@ -301,11 +382,18 @@ impl Viewer {
                             reply
                         }
                     };
+                    growing = !state.done && state.ready() && (request.source || reply.plain);
+                    drawn = Instant::now();
                     if ctx.check().is_ok() && lock(&desired).id == request.id {
                         *lock(&result) = Some(reply);
                     }
                 }
-            });
+            };
+            // Deeply nested documents recurse, and overflowing a stack would end the process.
+            std::thread::Builder::new()
+                .stack_size(RENDER_STACK)
+                .spawn(worker)
+                .expect("spawn viewer renderer");
         }
         Self {
             title,
@@ -326,10 +414,13 @@ impl Viewer {
             self.redraw |= self.current.image.is_some() || reply.image.is_some();
             self.current = reply;
         }
-        self.graphics = lock(&self.source)
-            .format
-            .as_ref()
-            .is_some_and(Format::graphics);
+        let source = lock(&self.desired).source;
+        self.graphics = !source
+            && !self.current.plain
+            && lock(&self.source)
+                .format
+                .as_ref()
+                .is_some_and(Format::graphics);
     }
     pub fn modal_changed(&mut self, modal: bool) -> bool {
         let changed = self.modal != modal;
@@ -353,6 +444,10 @@ impl Viewer {
         if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
             return true;
         }
+        let has_source = lock(&self.source)
+            .format
+            .as_ref()
+            .is_some_and(|f| f.source_limit().is_some());
         let mut r = lock(&self.desired);
         let before = *r;
         let top = if r.id == self.current.id {
@@ -401,6 +496,12 @@ impl Viewer {
                 r.top = 0;
                 r.left = 0;
             }
+            KeyCode::Char('s') if has_source => {
+                r.source = !r.source;
+                r.zoom = 0;
+                r.top = 0;
+                r.left = 0;
+            }
             _ => {}
         }
         if *r != before {
@@ -432,14 +533,22 @@ impl Viewer {
         }
         let source = lock(&self.source).clone();
         let format = source.format.as_ref().map_or("Loading", Format::label);
-        let rendering = source.done
+        let desired = *lock(&self.desired);
+        let stale = self.current.id != desired.id;
+        let empty = self.current.image.is_none() && self.current.lines.is_empty();
+        let rendering = source.ready()
             && source.error.is_none()
             && self.current.error.is_none()
-            && source.format.as_ref().is_some_and(Format::graphics)
-            && (self.current.image.is_none() || self.current.id != lock(&self.desired).id);
+            && !desired.source
+            && !self.current.plain
+            && match &source.format {
+                Some(format) if format.graphics() => self.current.image.is_none() || stale,
+                Some(Format::Html | Format::Office(_)) => empty,
+                _ => false,
+            };
         let progress = if rendering {
             " · Rendering…".into()
-        } else if source.done {
+        } else if source.done || (source.ready() && !desired.source && !self.current.plain) {
             String::new()
         } else {
             format!(
@@ -464,8 +573,9 @@ impl Viewer {
         };
         frame.render_widget(
             Paragraph::new(format!(
-                " {} · {} · Read-only{} · {}",
+                " {}{} · {} · Read-only{} · {}",
                 format,
+                if desired.source { " source" } else { "" },
                 position,
                 progress,
                 clean(&self.title)
@@ -493,22 +603,48 @@ impl Viewer {
         } else if let Some(image) = &self.current.image {
             frame.render_widget(graphics::Graphic(image), content);
         } else if rendering {
-            frame.render_widget(Paragraph::new("Rendering image… Esc: cancel"), content);
+            frame.render_widget(
+                Paragraph::new(if self.graphics {
+                    "Rendering image… Esc: cancel"
+                } else {
+                    "Rendering document… Esc: cancel"
+                }),
+                content,
+            );
         } else if self.current.lines.is_empty() && !source.done {
             frame.render_widget(Paragraph::new("Loading… Esc: cancel"), content);
         } else {
             frame.render_widget(Paragraph::new(self.current.lines.clone()), content);
         }
         if area.height > 1 {
-            let controls = if self.graphics {
-                "Esc/q Close · Arrows/Wheel Pan · PgUp/Dn Scroll · +/- Zoom · 0 Fit · n/p PDF page"
-            } else {
-                "Esc/q Close · Arrows/Wheel Scroll · PgUp/Dn Page · Home/End"
-            };
-            let footer = if let Some(note) = source.note {
+            let mut controls = String::from(match &source.format {
+                Some(Format::Svg) if self.graphics => {
+                    "Esc/q Close · Arrows/Wheel Pan · PgUp/Dn Scroll · +/- Zoom · 0 Fit"
+                }
+                _ if self.graphics => {
+                    "Esc/q Close · Arrows/Wheel Pan · PgUp/Dn Scroll · +/- Zoom · 0 Fit · n/p PDF page"
+                }
+                _ => "Esc/q Close · Arrows/Wheel Scroll · PgUp/Dn Page · Home/End",
+            });
+            if source
+                .format
+                .as_ref()
+                .is_some_and(|f| f.source_limit().is_some())
+            {
+                controls.insert_str(
+                    "Esc/q Close · ".len(),
+                    if desired.source {
+                        "s Rendered · "
+                    } else {
+                        "s Source · "
+                    },
+                );
+            }
+            let note = self.current.note.as_deref().or(source.note.as_deref());
+            let footer = if let Some(note) = note.map(clean) {
                 format!("{note} · {controls}")
             } else {
-                controls.into()
+                controls
             };
             frame.render_widget(
                 Paragraph::new(footer).style(Style::default().bg(Color::Rgb(30, 38, 49))),
@@ -531,7 +667,27 @@ fn load(path: VfsPath, ctx: &Context, shared: &Mutex<Source>, revision: &AtomicU
     );
     lock(shared).total = metadata.size;
     let mut reader = BufReader::with_capacity(64 * 1024, path.fs.open_read(&path.path, ctx)?);
-    let format = detect(&path.path, reader.fill_buf()?);
+    let probe = reader.fill_buf()?;
+    let format = detect(&path.path, probe);
+    let extension = extension(&path.path);
+    if probe.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
+        && Office::from_extension(&extension).is_some()
+    {
+        lock(shared).note = Some("Password-protected Office document: showing bytes".into());
+    }
+    if let Some(limit) = format.source_limit() {
+        let source = syntax(&path.path, &extension, probe);
+        return load_markup(
+            reader,
+            format,
+            source,
+            limit,
+            metadata.size,
+            ctx,
+            shared,
+            revision,
+        );
+    }
     lock(shared).format = Some(format.clone());
     revision.fetch_add(1, Ordering::Release);
     match &format {
@@ -539,43 +695,10 @@ fn load(path: VfsPath, ctx: &Context, shared: &Mutex<Source>, revision: &AtomicU
             let store = Arc::new(Mutex::new(Store::new()?));
             lock(shared).store = Some(store.clone());
             if format == Format::Binary {
-                let mut offset = 0u64;
-                loop {
-                    ctx.check()?;
-                    let mut bytes = [0; 16];
-                    let mut n = 0;
-                    while n < bytes.len() {
-                        let got = reader.read(&mut bytes[n..])?;
-                        if got == 0 {
-                            break;
-                        }
-                        n += got;
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                    let mut value = format!("{offset:016x}  ");
-                    for b in &bytes[..n] {
-                        value.push_str(&format!("{b:02x} "));
-                    }
-                    value.push_str(&"   ".repeat(16 - n));
-                    value.push_str(" │");
-                    for b in &bytes[..n] {
-                        value.push(if b.is_ascii_graphic() || *b == b' ' {
-                            *b as char
-                        } else {
-                            '.'
-                        });
-                    }
-                    value.push_str("│\n");
-                    lock(&store).write(&value, Ink::default(), None)?;
-                    offset += n as u64;
-                    if offset.is_multiple_of(65536) || n < 16 {
-                        lock(shared).bytes = offset;
-                        revision.fetch_add(1, Ordering::Release);
-                    }
-                }
-                lock(shared).bytes = offset;
+                index_hex(&mut reader, &store, ctx, |offset| {
+                    lock(shared).bytes = offset;
+                    revision.fetch_add(1, Ordering::Release);
+                })?;
             } else {
                 index_text(&mut reader, &format, &store, ctx, shared, revision)?;
             }
@@ -623,6 +746,120 @@ fn load(path: VfsPath, ctx: &Context, shared: &Mutex<Source>, revision: &AtomicU
     }
     Ok(())
 }
+/// Load HTML or SVG: a bounded snapshot to render plus its source, or only the source of
+/// larger input, which then appears progressively like any other text.
+#[allow(clippy::too_many_arguments)]
+fn load_markup(
+    mut reader: impl BufRead,
+    format: Format,
+    source: Format,
+    limit: u64,
+    size: u64,
+    ctx: &Context,
+    shared: &Mutex<Source>,
+    revision: &AtomicU64,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = tempfile::tempfile().context("Create private viewer snapshot")?;
+    let mut copied = 0;
+    // The advertised size only avoids a delay; the bytes read decide.
+    if size <= limit {
+        lock(shared).format = Some(format.clone());
+        revision.fetch_add(1, Ordering::Release);
+        let mut buffer = [0; 64 * 1024];
+        while copied <= limit {
+            ctx.check()?;
+            let room = (limit + 1 - copied).min(buffer.len() as u64) as usize;
+            let n = reader.read(&mut buffer[..room])?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buffer[..n])
+                .context("Write viewer snapshot (check free temporary disk space)")?;
+            copied += n as u64;
+            lock(shared).bytes = copied;
+            revision.fetch_add(1, Ordering::Release);
+        }
+        file.flush()?;
+        file.seek(SeekFrom::Start(0))?;
+    }
+    let store = Arc::new(Mutex::new(Store::new()?));
+    if size > limit || copied > limit {
+        {
+            let mut state = lock(shared);
+            state.note = Some(format!(
+                "Source view: {} larger than {}",
+                format.label(),
+                crate::util::size(limit)
+            ));
+            state.format = Some(source.clone());
+            state.store = Some(store.clone());
+            state.bytes = 0;
+        }
+        revision.fetch_add(1, Ordering::Release);
+        let mut all = BufReader::with_capacity(64 * 1024, file.chain(reader));
+        index_text(&mut all, &source, &store, ctx, shared, revision)?;
+        return lock(&store).finish();
+    }
+    let snapshot = Arc::new(Snapshot::new(file)?);
+    {
+        let mut state = lock(shared);
+        state.snapshot = Some(snapshot.clone());
+        state.store = Some(store.clone());
+        state.bytes = 0; // Counts indexing from here on.
+        state.total = copied;
+    }
+    revision.fetch_add(1, Ordering::Release);
+    // A throwaway revision: announcing each line would encode the image again. The render
+    // worker follows the growing source by itself while that is on screen.
+    let mut bytes = snapshot.as_ref().as_ref();
+    index_text(&mut bytes, &source, &store, ctx, shared, &AtomicU64::new(0))?;
+    lock(&store).finish()
+}
+fn index_hex(
+    reader: &mut impl Read,
+    store: &Mutex<Store>,
+    ctx: &Context,
+    progress: impl Fn(u64),
+) -> Result<()> {
+    let mut offset = 0u64;
+    loop {
+        ctx.check()?;
+        let mut bytes = [0; 16];
+        let mut n = 0;
+        while n < bytes.len() {
+            let got = reader.read(&mut bytes[n..])?;
+            if got == 0 {
+                break;
+            }
+            n += got;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut value = format!("{offset:016x}  ");
+        for b in &bytes[..n] {
+            value.push_str(&format!("{b:02x} "));
+        }
+        value.push_str(&"   ".repeat(16 - n));
+        value.push_str(" │");
+        for b in &bytes[..n] {
+            value.push(if b.is_ascii_graphic() || *b == b' ' {
+                *b as char
+            } else {
+                '.'
+            });
+        }
+        value.push_str("│\n");
+        lock(store).write(&value, Ink::default(), None)?;
+        offset += n as u64;
+        if offset.is_multiple_of(65536) || n < 16 {
+            progress(offset);
+        }
+    }
+    progress(offset);
+    Ok(())
+}
 const MARKDOWN_STYLING_LIMIT: u64 = 1024 * 1024;
 fn index_text(
     reader: &mut impl BufRead,
@@ -655,7 +892,20 @@ fn index_text(
         }
         drop(store);
         if too_long && syntax.is_some() {
-            lock(shared).note = Some("Very long lines use plain styling".into());
+            const NOTE: &str = "Very long lines use plain styling";
+            let mut state = lock(shared);
+            // With a rendered view, this concerns only its source.
+            let note = if state.snapshot.is_some() {
+                &mut state.source_note
+            } else {
+                &mut state.note
+            };
+            match note {
+                Some(note) if note.contains(NOTE) => {}
+                Some(note) => *note = format!("{note} · {NOTE}"),
+                None => *note = Some(NOTE.into()),
+            }
+            drop(state);
             if ends {
                 highlighter = syntax.map(text::highlighter);
             }
@@ -701,7 +951,11 @@ fn fragment(reader: &mut impl BufRead) -> Result<Vec<u8>> {
 
 #[derive(Default)]
 struct RenderCache {
-    markdown: Option<(u16, Store)>,
+    text: Option<(u16, Store)>,
+    svg: Option<resvg::usvg::Tree>,
+    /// Why a document could not be rendered, so that it is not parsed again on every key.
+    failed: Option<String>,
+    hex: Option<Mutex<Store>>,
     image: Option<DynamicImage>,
     pdf: Option<hayro::hayro_syntax::Pdf>,
     // One rendered page is retained: revisiting other pages rerenders them.
@@ -718,27 +972,55 @@ fn render(
     let Some(format) = &source.format else {
         return Ok(reply);
     };
-    if let Some(store) = &source.store {
+    if let Some(snapshot) = &source.snapshot
+        && matches!(format, Format::Svg | Format::Html | Format::Office(_))
+        && !r.source
+    {
+        if cache.failed.is_none()
+            && let Err(error) = guard(|| prepare(format, r.width, snapshot, cache, ctx))
+        {
+            ctx.check()?;
+            cache.failed = Some(format!("Cannot render {}: {error:#}", format.label()));
+        }
+        if cache.failed.is_none() {
+            if let Some(tree) = &cache.svg {
+                svg_view(&mut reply, tree, &mut cache.page, r, picker)?;
+            } else if let Some((_, store)) = &mut cache.text {
+                text_view(&mut reply, store, r, false)?;
+            }
+            ctx.check()?;
+            return Ok(reply);
+        }
+        reply.note = cache.failed.clone();
+        reply.plain = true;
+    }
+    if let (Some(snapshot), Format::Office(_)) = (&source.snapshot, format) {
+        if cache.hex.is_none() {
+            let store = Mutex::new(Store::new()?);
+            index_hex(&mut snapshot.as_ref().as_ref(), &store, ctx, |_| {})?;
+            lock(&store).finish()?;
+            cache.hex = Some(store);
+        }
+        text_view(&mut reply, &mut lock(cache.hex.as_ref().unwrap()), r, false)?;
+    } else if let Some(store) = &source.store {
+        if reply.note.is_none() {
+            reply.note = source.source_note.clone();
+        }
         let mut store = lock(store);
         text_view(&mut reply, &mut store, r, !matches!(format, Format::Binary))?;
     } else if let Some(snapshot) = &source.snapshot {
         match format {
             Format::Markdown => {
                 if cache
-                    .markdown
+                    .text
                     .as_ref()
                     .is_none_or(|(width, _)| *width != r.width)
                 {
                     let source = std::str::from_utf8(snapshot.as_ref().as_ref())
                         .context("Markdown must be UTF-8")?;
-                    cache.markdown = Some((r.width, text::markdown(source, r.width, ctx)?));
+                    cache.text = Some((r.width, text::markdown(source, r.width, ctx)?));
                 }
-                text_view(
-                    &mut reply,
-                    &mut cache.markdown.as_mut().unwrap().1,
-                    r,
-                    false,
-                )?;
+                text_view(&mut reply, &mut cache.text.as_mut().unwrap().1, r, false)?;
             }
             Format::Image => {
                 if cache.image.is_none() {
@@ -823,6 +1105,51 @@ fn render(
     }
     ctx.check()?;
     Ok(reply)
+}
+/// Parse a document for the current width. An error here makes the viewer show its source.
+fn prepare(
+    format: &Format,
+    width: u16,
+    snapshot: &Snapshot,
+    cache: &mut RenderCache,
+    ctx: &Context,
+) -> Result<()> {
+    let bytes = snapshot.as_ref();
+    let wraps = !matches!(format, Format::Office(kind) if !kind.wraps());
+    let current = cache
+        .text
+        .as_ref()
+        .is_some_and(|(old, _)| *old == width || !wraps);
+    match format {
+        Format::Svg if cache.svg.is_none() => cache.svg = Some(svg::parse(bytes)?),
+        Format::Html if !current => cache.text = Some((width, html::render(bytes, width, ctx)?)),
+        Format::Office(kind) if !current => {
+            cache.text = Some((width, office::render(*kind, bytes, width, ctx)?));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn svg_view(
+    reply: &mut Reply,
+    tree: &resvg::usvg::Tree,
+    page: &mut Option<(usize, u32, DynamicImage)>,
+    r: Request,
+    picker: &Picker,
+) -> Result<()> {
+    let font = picker.font_size();
+    let size = tree.size();
+    let fit = (f32::from(r.width) * f32::from(font.0) / size.width())
+        .min(f32::from(r.height) * f32::from(font.1) / size.height());
+    let scale = fit * zoom(r.zoom);
+    if page
+        .as_ref()
+        .is_none_or(|(_, bits, _)| *bits != scale.to_bits())
+    {
+        *page = None;
+        *page = Some((0, scale.to_bits(), svg::render(tree, scale)?));
+    }
+    graphics_view(reply, &page.as_ref().unwrap().2, r, picker, true)
 }
 fn text_view(reply: &mut Reply, store: &mut Store, r: Request, numbers: bool) -> Result<()> {
     reply.total = store.rows;
@@ -963,10 +1290,12 @@ pub fn clear_graphics(picker: &Picker) -> Result<()> {
 }
 
 #[cfg(test)]
+mod document_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use ratatui_image::Image;
-    use std::{path::Path, time::Instant};
+    use std::path::Path;
 
     #[test]
     fn markdown_styling_limit_preserves_complete_plain_text_index() {
@@ -1017,7 +1346,7 @@ mod tests {
                     )
                     .unwrap();
                     assert!(reply.lines.iter().any(|line| row(line).contains("last")));
-                    assert!(cache.markdown.is_none());
+                    assert!(cache.text.is_none());
                 }
                 drop(state);
                 assert!(weak.upgrade().is_none());
@@ -1058,39 +1387,31 @@ mod tests {
         eprintln!("zoom: {:?}", start.elapsed());
     }
 
-    fn source() -> Mutex<Source> {
-        Mutex::new(Source {
-            format: None,
-            store: None,
-            snapshot: None,
-            bytes: 0,
-            total: 0,
-            done: false,
-            error: None,
-            note: None,
-        })
+    pub(super) fn source() -> Mutex<Source> {
+        Mutex::new(Source::default())
     }
-    fn request() -> Request {
+    pub(super) fn request() -> Request {
         Request {
             id: 1,
             top: 0,
             left: 0,
             page: 0,
             zoom: 0,
+            source: false,
             width: 40,
             height: 8,
         }
     }
-    fn local(path: &Path) -> VfsPath {
+    pub(super) fn local(path: &Path) -> VfsPath {
         VfsPath::new(Arc::new(crate::vfs::local::Local), path.to_owned())
     }
-    fn row(line: &Line<'_>) -> String {
+    pub(super) fn row(line: &Line<'_>) -> String {
         line.spans
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
     }
-    fn wait(viewer: &mut Viewer, predicate: impl Fn(&Viewer) -> bool) {
+    pub(super) fn wait(viewer: &mut Viewer, predicate: impl Fn(&Viewer) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             viewer.poll();

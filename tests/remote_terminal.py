@@ -33,9 +33,20 @@ for key in sys.argv[1:] or ["MC_TEST_FTP", "MC_TEST_SFTP", "MC_TEST_SSH"]:
             send(b"\x1b[15~"); send(b"\r")  # F5 copy to local panel
             wait_for(lambda: Path(destination, "hello.txt").exists())
             assert Path(destination, "hello.txt").read_text() == "hello world"
+            send(b"page")  # type to jump
+            pump(0.3)
+            output.clear()
+            send(b"\x1bOR")
+            wait_for(lambda: b"HTML" in output)
+            pump(0.4)
+            output.clear()
+            send(b"\x0c")
+            wait_for(lambda: b"Remote page" in output)
+            assert b"HIDDEN" not in output  # rendered, not source
+            send(b"\x1b")
             pump(0.4)
             send(b"\x1b[21~")  # F10
             session.wait_exit()
         finally:
             session.close()
-print("Remote terminal tests passed: FTP/SFTP/SSH startup, masked retry, selection, viewer, copy, exit")
+print("Remote terminal tests passed: FTP/SFTP/SSH startup, masked retry, selection, viewer, copy, HTML preview, exit")

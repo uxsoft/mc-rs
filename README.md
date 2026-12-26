@@ -107,6 +107,10 @@ F3, the clickable **View** function key, and **View → View file** open the hig
 - Markdown inputs up to 1 MiB (`.md`, `.markdown`, `.mdown`, `.mkd`, case-insensitive) renders headings, emphasis, lists, task lists, quotes, tables, links, and highlighted fenced code. Prose wraps on resize; code blocks keep their layout. Image references show their descriptions and paths. Links and embedded HTML are inert; viewing never fetches referenced content.
   Larger Markdown inputs remain fully browsable as plain text with line numbers and a persistent styling-limit notice. The limit bounds parser input, not total memory; the plain-text index is reused across resizes.
 - Images support PNG, JPEG, GIF, WebP, BMP, TIFF, and ICO. Animated and multi-image files show their first frame/page. Images fit the screen initially.
+- SVG drawings appear as pixels on a white page and stay sharp when zoomed. Images embedded as `data:` are drawn. Text uses installed fonts. Compressed `.svgz` files show bytes.
+- HTML appears as wrapped text with headings, lists, tables, and a numbered list of link targets at the end. Scripts and page styling are ignored.
+- Office documents appear as read-only text. Word (DOCX, DOCM, DOTX, DOTM) shows headings, paragraphs, bullets, and tables, but not headers, footers, footnotes, comments, or tracked deletions; numbered lists show bullets. Excel (XLSX, XLSM, XLTX, XLTM) shows every sheet with its stored values, without cell formatting apart from dates. PowerPoint (PPTX, PPTM, POTX, POTM, PPSX, PPSM) shows slide text, tables, and speaker notes. Password-protected documents and older DOC/XLS/PPT files show bytes.
+- Viewing a document never fetches anything it refers to, neither from the network nor from other files.
 - PDFs render actual pages, including raster/scanned content, using the bundled Hayro renderer and fonts. Pages initially fit the width. Encrypted PDFs and unsupported or damaged documents may fail with an error; advanced PDF rendering features are subject to Hayro’s support. No PDF command or additional native rendering library is required.
 - Native Kitty, Sixel, and iTerm2 graphics are used when protocol support and cell dimensions can be detected. Unix terminals receive a bounded capability probe; other platforms use available terminal information and environment hints. Other terminals use colored Unicode half-blocks, which provide much lower resolution, especially for PDF text. All rendering and image encoding happen in background workers.
 
@@ -121,8 +125,11 @@ For fastest photo/PDF rendering, use `cargo run --release -- [LEFT_DIRECTORY] [R
 | Home/End | Beginning/end; End follows loading until indexing finishes |
 | `+` / `-` / `0` | Image/PDF zoom in / out / initial fit |
 | `n` / `p` | Next/previous PDF page |
+| `s` | HTML/SVG: switch between rendered view and highlighted source |
 
 The header shows the format, row or PDF page, and loading/rendering progress. File-operation shortcuts are consumed while viewing. Authentication and background-job conflict prompts still take priority. Image and PDF frames retain their pixel colors even with `NO_COLOR` set; the panels continue to honor that setting.
+
+HTML over 4 MiB or nested over 1,000 levels deep, and SVG over 8 MiB, open as source, which has no size limit. Office documents that unpack to more than 256 MiB show bytes. The same happens, with the reason in the footer, when a document cannot be rendered.
 
 Large files are not truncated at a preview limit. Text loads progressively into private temporary files with a disk-backed row index and persisted highlighting, so distant navigation does not need to rehighlight preceding lines. A text/code line over 256 KiB remains fully viewable with plain styling; syntax highlighting restarts after that line. Markdown and PDF input use immutable, privately owned mapped snapshots; images and PDFs wait for their input to finish loading. Only visible text rows and one PDF page bitmap are retained for display. Input size is limited by available temporary storage; decoded images and rendered pages are limited to 64 megapixels (256 MiB RGBA), with additional parser/decoder working memory. Reduce zoom if a PDF page exceeds the rendering limit. Errors report failed reads, decoding, or temporary-file writes.
 
@@ -130,7 +137,7 @@ Large files are not truncated at a preview limit. Text loads progressively into 
 
 ## Archives
 
-Press Enter to browse ZIP-based application files just like ZIP archives: JAR/WAR/EAR; Word DOCX/DOCM/DOTX/DOTM; Excel XLSX/XLSM/XLSB/XLTX/XLTM/XLAM; PowerPoint PPTX/PPTM/POTX/POTM/PPSX/PPSM/PPAM/SLDX/SLDM; Visio VSDX/VSDM/VSSX/VSSM/VSTX/VSTM; and Office THMX themes. Extensions are case-insensitive. F3 views a member and F5 copies it out, including nested archives and remote sources. These files retain their application-specific icons where available. Legacy DOC/XLS/PPT files are not ZIP containers and are not browsable archives. Format references: [JAR](https://docs.oracle.com/javase/8/docs/technotes/guides/jar/index.html) and [Office formats](https://learn.microsoft.com/en-us/office/compatibility/office-file-format-reference).
+Press Enter to browse ZIP-based application files just like ZIP archives: JAR/WAR/EAR; Word DOCX/DOCM/DOTX/DOTM; Excel XLSX/XLSM/XLSB/XLTX/XLTM/XLAM; PowerPoint PPTX/PPTM/POTX/POTM/PPSX/PPSM/PPAM/SLDX/SLDM; Visio VSDX/VSDM/VSSX/VSSM/VSTX/VSTM; and Office THMX themes. Extensions are case-insensitive. F3 on a Word, Excel, or PowerPoint file previews its text instead of browsing it. F3 views a member and F5 copies it out, including nested archives and remote sources. These files retain their application-specific icons where available. Legacy DOC/XLS/PPT files are not ZIP containers and are not browsable archives. Format references: [JAR](https://docs.oracle.com/javase/8/docs/technotes/guides/jar/index.html) and [Office formats](https://learn.microsoft.com/en-us/office/compatibility/office-file-format-reference).
 
 Enter opens ZIP, RAR, tar, 7z, `.tar.gz`, `.tgz`, or `.gz` in a read-only panel. F5 copies entries to a local destination; F3 opens a file in the built-in viewer. Parent navigation at the archive root returns to the containing directory.
 

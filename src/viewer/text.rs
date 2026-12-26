@@ -8,6 +8,19 @@ use syntect::{
     parsing::{SyntaxReference, SyntaxSet},
 };
 
+pub(super) const ACCENT: Ink = Ink {
+    rgb: [96, 210, 190],
+    flags: 1,
+};
+pub(super) const CODE: [u8; 3] = [235, 203, 139];
+pub(super) const MUTED: [u8; 3] = [123, 138, 156];
+pub(super) const fn muted() -> Ink {
+    Ink {
+        rgb: MUTED,
+        flags: 0,
+    }
+}
+
 pub(super) fn syntaxes() -> &'static SyntaxSet {
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
     SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines)
@@ -53,10 +66,7 @@ pub(super) fn highlight(
 /// Parse the mapped document once per width. Styled rows and their index stay on disk.
 pub(super) fn markdown(source: &str, width: u16, cancel: &crate::vfs::Context) -> Result<Store> {
     let mut store = Store::new()?;
-    let accent = Ink {
-        rgb: [96, 210, 190],
-        flags: 1,
-    };
+    let accent = ACCENT;
     let mut styles = vec![Ink::default()];
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut code: Option<HighlightLines<'static>> = None;
@@ -89,7 +99,7 @@ pub(super) fn markdown(source: &str, width: u16, cancel: &crate::vfs::Context) -
                     Tag::BlockQuote(_) => {
                         paragraph(&mut store)?;
                         store.write("│ ", accent, None)?;
-                        next.rgb = [123, 138, 156];
+                        next.rgb = MUTED;
                     }
                     Tag::List(start) => {
                         paragraph(&mut store)?;
@@ -210,7 +220,7 @@ pub(super) fn markdown(source: &str, width: u16, cancel: &crate::vfs::Context) -
             Event::Code(value) => store.write(
                 &value,
                 Ink {
-                    rgb: [235, 203, 139],
+                    rgb: CODE,
                     flags: 0,
                 },
                 Some(width),
@@ -226,21 +236,16 @@ pub(super) fn markdown(source: &str, width: u16, cancel: &crate::vfs::Context) -
                 store.write(if done { "[x] " } else { "[ ] " }, accent, Some(width))?
             }
             // Raw HTML is displayed as inert text, never interpreted or fetched.
-            Event::Html(value) | Event::InlineHtml(value) => store.write(
-                &value,
-                Ink {
-                    rgb: [123, 138, 156],
-                    flags: 0,
-                },
-                Some(width),
-            )?,
+            Event::Html(value) | Event::InlineHtml(value) => {
+                store.write(&value, muted(), Some(width))?
+            }
             _ => {}
         }
     }
     store.finish()?;
     Ok(store)
 }
-fn paragraph(store: &mut Store) -> Result<()> {
+pub(super) fn paragraph(store: &mut Store) -> Result<()> {
     if store.column() > 0 {
         store.newline()?;
     }
